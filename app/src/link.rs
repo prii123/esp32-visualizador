@@ -23,6 +23,9 @@ pub enum Event {
         freq: u32,
         #[serde(default)]
         duty: f32,
+        /// Milisegundos desde que arranco la placa.
+        #[serde(default)]
+        t: i64,
     },
     Error { msg: String },
 }

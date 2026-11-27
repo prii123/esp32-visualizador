@@ -1,6 +1,8 @@
 mod board;
 mod db;
+mod history;
 mod link;
+mod timeline;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -10,6 +12,7 @@ use serde_json::json;
 
 use board::Slot;
 use link::{Event, Incoming, Link};
+use timeline::Timeline;
 
 const MODES: [(&str, &str); 7] = [
     ("off", "Apagado"),
@@ -47,6 +50,8 @@ struct App {
     pwm_duty: f32,
     last_pwm_send: Instant,
     console: VecDeque<String>,
+    show_timeline: bool,
+    timeline: Timeline,
 }
 
 fn list_ports() -> Vec<String> {
@@ -73,6 +78,8 @@ impl App {
             pwm_duty: 0.0,
             last_pwm_send: Instant::now(),
             console: VecDeque::new(),
+            show_timeline: false,
+            timeline: Timeline::default(),
         }
     }
 
@@ -123,6 +130,7 @@ impl App {
                     self.ready = false;
                     self.last_hello = Instant::now();
                     self.pins.clear();
+                    self.timeline.start_session();
                 }
                 Err(e) => self.print(format!("Error de SQLite: {e}")),
             },
@@ -131,6 +139,7 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.timeline.live.stop();
         self.link = None;
         self.ready = false;
         self.pins.clear();
@@ -165,7 +174,8 @@ impl App {
                             self.pins.clear();
                             self.send(json!({"cmd": "state"}));
                         }
-                        Ok(Event::Pin { pin, mode, value, mv, freq, duty }) => {
+                        Ok(Event::Pin { pin, mode, value, mv, freq, duty, t }) => {
+                            self.timeline.live.push(t, pin, &mode, value, mv);
                             // Al entrar en PWM (o al reconectar) se sincronizan los deslizadores.
                             let new_pwm = mode == "pwm"
                                 && self.pins.get(&pin).map_or(true, |s| s.mode != "pwm");
@@ -376,6 +386,15 @@ impl eframe::App for App {
             .show(ctx, |ui| self.controls(ui));
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.show_timeline, false, "Placa");
+                ui.selectable_value(&mut self.show_timeline, true, "Linea de tiempo");
+            });
+            ui.separator();
+            if self.show_timeline {
+                self.timeline.ui(ui, &self.db, self.session);
+                return;
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("ESP32 DevKit V1");
                 egui::Grid::new("board").spacing([40.0, 4.0]).show(ui, |ui| {
@@ -394,7 +413,7 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let db = db::Db::open("esp32-monitor.db").expect("no se pudo abrir la base de datos");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 760.0]),
         ..Default::default()
     };
     eframe::run_native(
