@@ -1,0 +1,8 @@
+app/target/
+firmware/.pio/
+firmware/sdkconfig*.old
+*.db
+*.db-shm
+*.db-wal
+exports/
+.vscode/

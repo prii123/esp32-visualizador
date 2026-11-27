@@ -1,0 +1,405 @@
+mod board;
+mod db;
+mod link;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use serde_json::json;
+
+use board::Slot;
+use link::{Event, Incoming, Link};
+
+const MODES: [(&str, &str); 7] = [
+    ("off", "Apagado"),
+    ("input", "Entrada"),
+    ("input_pullup", "Entrada pull-up"),
+    ("input_pulldown", "Entrada pull-down"),
+    ("output", "Salida"),
+    ("adc", "Analogico (ADC)"),
+    ("pwm", "PWM"),
+];
+
+const FIRMWARE_VERSION: u32 = 2;
+
+struct PinState {
+    mode: String,
+    value: u16,
+    mv: u32,
+    freq: u32,
+    duty: f32,
+}
+
+struct App {
+    db: db::Db,
+    ports: Vec<String>,
+    port: String,
+    last_scan: Instant,
+    link: Option<Link>,
+    session: i64,
+    ready: bool,
+    last_hello: Instant,
+    pins: BTreeMap<u8, PinState>,
+    selected: Option<u8>,
+    // Posicion de los deslizadores PWM del pin elegido.
+    pwm_freq: u32,
+    pwm_duty: f32,
+    last_pwm_send: Instant,
+    console: VecDeque<String>,
+}
+
+fn list_ports() -> Vec<String> {
+    serialport::available_ports()
+        .map(|ports| ports.into_iter().map(|p| p.port_name).collect())
+        .unwrap_or_default()
+}
+
+impl App {
+    fn new(db: db::Db) -> Self {
+        let ports = list_ports();
+        Self {
+            db,
+            port: ports.first().cloned().unwrap_or_default(),
+            ports,
+            last_scan: Instant::now(),
+            link: None,
+            session: 0,
+            ready: false,
+            last_hello: Instant::now(),
+            pins: BTreeMap::new(),
+            selected: None,
+            pwm_freq: 1000,
+            pwm_duty: 0.0,
+            last_pwm_send: Instant::now(),
+            console: VecDeque::new(),
+        }
+    }
+
+    /// Busca puertos cada segundo y elige el que se acabe de conectar.
+    fn scan_ports(&mut self) {
+        if self.link.is_some() || self.last_scan.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_scan = Instant::now();
+        let ports = list_ports();
+        if let Some(new) = ports.iter().find(|p| !self.ports.contains(p)) {
+            self.port = new.clone();
+        } else if !ports.contains(&self.port) {
+            self.port = ports.first().cloned().unwrap_or_default();
+        }
+        self.ports = ports;
+    }
+
+    fn print(&mut self, text: String) {
+        self.console.push_back(text);
+        if self.console.len() > 200 {
+            self.console.pop_front();
+        }
+    }
+
+    fn record(&mut self, direction: &str, line: &str) {
+        if let Err(e) = self.db.log(self.session, direction, line) {
+            self.print(format!("Error de SQLite: {e}"));
+        }
+        self.print(format!("{direction}  {line}"));
+    }
+
+    fn send(&mut self, cmd: serde_json::Value) {
+        let line = cmd.to_string();
+        if let Some(link) = &self.link {
+            if link.tx.send(line.clone()).is_ok() {
+                self.record("tx", &line);
+            }
+        }
+    }
+
+    fn connect(&mut self, ctx: &egui::Context) {
+        match link::connect(&self.port, ctx.clone()) {
+            Ok(link) => match self.db.new_session(&self.port) {
+                Ok(id) => {
+                    self.session = id;
+                    self.link = Some(link);
+                    self.ready = false;
+                    self.last_hello = Instant::now();
+                    self.pins.clear();
+                }
+                Err(e) => self.print(format!("Error de SQLite: {e}")),
+            },
+            Err(e) => self.print(format!("No se pudo abrir {}: {e}", self.port)),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.link = None;
+        self.ready = false;
+        self.pins.clear();
+    }
+
+    /// Copia a los deslizadores lo que la placa dice tener.
+    fn sync_pwm(&mut self, pin: u8) {
+        let (freq, duty) = match self.pins.get(&pin) {
+            Some(s) if s.mode == "pwm" => (s.freq, s.duty),
+            _ => (1000, 0.0),
+        };
+        self.pwm_freq = freq;
+        self.pwm_duty = duty;
+    }
+
+    fn poll(&mut self) {
+        let incoming: Vec<Incoming> = match &self.link {
+            Some(link) => link.rx.try_iter().collect(),
+            None => return,
+        };
+        for message in incoming {
+            match message {
+                Incoming::Line(line) => {
+                    self.record("rx", &line);
+                    // Lo que no es del protocolo (logs de arranque) solo se muestra.
+                    match serde_json::from_str::<Event>(&line) {
+                        Ok(Event::Hello { ver }) => {
+                            if ver < FIRMWARE_VERSION {
+                                self.print("Firmware antiguo: vuelve a cargarlo en la placa.".into());
+                            }
+                            self.ready = true;
+                            self.pins.clear();
+                            self.send(json!({"cmd": "state"}));
+                        }
+                        Ok(Event::Pin { pin, mode, value, mv, freq, duty }) => {
+                            // Al entrar en PWM (o al reconectar) se sincronizan los deslizadores.
+                            let new_pwm = mode == "pwm"
+                                && self.pins.get(&pin).map_or(true, |s| s.mode != "pwm");
+                            self.pins.insert(pin, PinState { mode, value, mv, freq, duty });
+                            if new_pwm && self.selected == Some(pin) {
+                                self.sync_pwm(pin);
+                            }
+                        }
+                        Ok(Event::Error { msg }) => self.print(format!("La ESP32 dice: {msg}")),
+                        Err(_) => {}
+                    }
+                }
+                Incoming::Closed(reason) => {
+                    self.print(format!("Conexion cerrada: {reason}"));
+                    self.disconnect();
+                }
+            }
+        }
+        // Reintenta el saludo hasta que el firmware conteste.
+        if self.link.is_some() && !self.ready && self.last_hello.elapsed() > Duration::from_secs(1) {
+            self.last_hello = Instant::now();
+            self.send(json!({"cmd": "hello"}));
+        }
+    }
+
+    fn pin_button(&mut self, ui: &mut egui::Ui, slot: Slot) {
+        let size = egui::vec2(170.0, 26.0);
+        match slot {
+            Slot::Fixed(name) => {
+                ui.add_enabled(false, egui::Button::new(name).min_size(size));
+            }
+            Slot::Gpio(pin) => {
+                let (text, fill) = match self.pins.get(&pin) {
+                    _ if board::is_reserved(pin) => (format!("GPIO {pin}  USB"), None),
+                    Some(s) if s.mode == "adc" => (
+                        format!("GPIO {pin}  ADC  {:.2} V", s.mv as f32 / 1000.0),
+                        Some(Color32::from_rgb(40, 90, 160)),
+                    ),
+                    Some(s) if s.mode == "pwm" => (
+                        format!("GPIO {pin}  PWM  {:.1}%", s.duty),
+                        Some(Color32::from_rgb(150, 90, 30)),
+                    ),
+                    Some(s) if s.mode != "off" => {
+                        let dir = if s.mode == "output" { "OUT" } else { "IN" };
+                        let (level, color) = if s.value == 1 {
+                            ("HIGH", Color32::from_rgb(30, 140, 70))
+                        } else {
+                            ("LOW", Color32::from_rgb(70, 70, 90))
+                        };
+                        (format!("GPIO {pin}  {dir}  {level}"), Some(color))
+                    }
+                    _ => (format!("GPIO {pin}"), None),
+                };
+                let mut button = egui::Button::new(text)
+                    .min_size(size)
+                    .selected(self.selected == Some(pin));
+                if let Some(color) = fill {
+                    button = button.fill(color);
+                }
+                if ui.add_enabled(!board::is_reserved(pin), button).clicked() {
+                    self.selected = Some(pin);
+                    self.sync_pwm(pin);
+                }
+            }
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let Some(pin) = self.selected else {
+            ui.label("Elige un pin de la placa.");
+            return;
+        };
+        ui.heading(format!("GPIO {pin}"));
+        if board::is_strapping(pin) {
+            ui.colored_label(Color32::YELLOW, "Afecta el arranque: cuidado con lo que conectes.");
+        }
+        if board::is_input_only(pin) {
+            ui.label("Solo entrada, sin pull interno.");
+        }
+
+        let current = self.pins.get(&pin).map_or("off", |s| s.mode.as_str()).to_string();
+        ui.add_enabled_ui(self.ready, |ui| {
+            ui.label("Modo");
+            for (mode, label) in MODES {
+                let valid = match mode {
+                    "off" | "input" => true,
+                    "adc" => board::has_adc(pin),
+                    _ => !board::is_input_only(pin),
+                };
+                let radio = egui::RadioButton::new(current == mode, label);
+                if ui.add_enabled(valid, radio).clicked() {
+                    self.send(json!({"cmd": "mode", "pin": pin, "mode": mode}));
+                }
+            }
+            ui.separator();
+            match current.as_str() {
+                "output" => self.output_controls(ui, pin),
+                "adc" => self.adc_view(ui, pin),
+                "pwm" => self.pwm_controls(ui, pin),
+                _ => {}
+            }
+        });
+    }
+
+    fn output_controls(&mut self, ui: &mut egui::Ui, pin: u8) {
+        ui.horizontal(|ui| {
+            if ui.button("Mandar HIGH").clicked() {
+                self.send(json!({"cmd": "write", "pin": pin, "value": 1}));
+            }
+            if ui.button("Mandar LOW").clicked() {
+                self.send(json!({"cmd": "write", "pin": pin, "value": 0}));
+            }
+        });
+    }
+
+    fn adc_view(&mut self, ui: &mut egui::Ui, pin: u8) {
+        let Some(state) = self.pins.get(&pin) else { return };
+        let volts = state.mv as f32 / 1000.0;
+        ui.label(RichText::new(format!("{volts:.2} V")).size(32.0));
+        ui.add(egui::ProgressBar::new(volts / 3.3));
+        ui.label(format!("Lectura cruda: {} de 4095", state.value));
+        ui.label("Aproximado: pierde precision cerca de 0 V y de 3.3 V.");
+        ui.colored_label(Color32::YELLOW, "Nunca mas de 3.3 V en el pin.");
+    }
+
+    fn pwm_controls(&mut self, ui: &mut egui::Ui, pin: u8) {
+        ui.label("Frecuencia");
+        let freq = ui.add(
+            egui::Slider::new(&mut self.pwm_freq, 1..=40_000)
+                .logarithmic(true)
+                .suffix(" Hz"),
+        );
+        ui.label("Ciclo de trabajo");
+        let duty = ui.add(
+            egui::Slider::new(&mut self.pwm_duty, 0.0..=100.0)
+                .fixed_decimals(1)
+                .suffix(" %"),
+        );
+        let servo = ui.button("Preajuste servo (50 Hz, centro)").clicked();
+        if servo {
+            self.pwm_freq = 50;
+            self.pwm_duty = 7.5;
+        }
+
+        // Mientras se arrastra se limita el envio; al soltar se manda el valor final.
+        let changed = freq.changed() || duty.changed();
+        let released = freq.drag_stopped() || duty.drag_stopped();
+        let throttled = self.last_pwm_send.elapsed() >= Duration::from_millis(100);
+        let dragging = freq.dragged() || duty.dragged();
+        if servo || released || (changed && (!dragging || throttled)) {
+            self.last_pwm_send = Instant::now();
+            // Redondeo a un decimal, que es lo que se muestra y devuelve la placa.
+            let duty = (f64::from(self.pwm_duty) * 10.0).round() / 10.0;
+            self.send(json!({"cmd": "pwm", "pin": pin, "freq": self.pwm_freq, "duty": duty}));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.scan_ports();
+        self.poll();
+        ctx.request_repaint_after(Duration::from_millis(200));
+
+        egui::TopBottomPanel::top("connection").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.link.is_none(), |ui| {
+                    egui::ComboBox::from_label("Puerto")
+                        .selected_text(self.port.clone())
+                        .show_ui(ui, |ui| {
+                            for name in &self.ports {
+                                ui.selectable_value(&mut self.port, name.clone(), name);
+                            }
+                        });
+                });
+                if self.link.is_some() {
+                    if ui.button("Desconectar").clicked() {
+                        self.disconnect();
+                    }
+                } else if ui.add_enabled(!self.port.is_empty(), egui::Button::new("Conectar")).clicked() {
+                    self.connect(ctx);
+                }
+                ui.label(match (&self.link, self.ready) {
+                    (None, _) if self.ports.is_empty() => "No hay puertos: conecta la placa",
+                    (None, _) => "Sin conexion",
+                    (Some(_), false) => "Esperando al firmware...",
+                    (Some(_), true) => "Conectado",
+                });
+            });
+        });
+
+        egui::TopBottomPanel::bottom("console")
+            .resizable(true)
+            .default_height(160.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in &self.console {
+                            ui.label(RichText::new(line).monospace());
+                        }
+                    });
+            });
+
+        egui::SidePanel::right("controls")
+            .min_width(280.0)
+            .show(ctx, |ui| self.controls(ui));
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("ESP32 DevKit V1");
+                egui::Grid::new("board").spacing([40.0, 4.0]).show(ui, |ui| {
+                    for (left, right) in board::LEFT.into_iter().zip(board::RIGHT) {
+                        self.pin_button(ui, left);
+                        self.pin_button(ui, right);
+                        ui.end_row();
+                    }
+                });
+                ui.label("USB abajo");
+            });
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let db = db::Db::open("esp32-monitor.db").expect("no se pudo abrir la base de datos");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Monitor ESP32",
+        options,
+        Box::new(|_cc| Ok(Box::new(App::new(db)))),
+    )
+}

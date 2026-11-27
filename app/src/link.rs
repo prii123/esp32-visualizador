@@ -1,0 +1,94 @@
+//! Comunicacion serie en un hilo aparte para no bloquear la interfaz.
+
+use std::io::{ErrorKind, Read, Write};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+use serde::Deserialize;
+
+/// Mensajes que envia el firmware.
+#[derive(Deserialize)]
+#[serde(tag = "evt", rename_all = "lowercase")]
+pub enum Event {
+    Hello { ver: u32 },
+    Pin {
+        pin: u8,
+        mode: String,
+        value: u16,
+        #[serde(default)]
+        mv: u32,
+        #[serde(default)]
+        freq: u32,
+        #[serde(default)]
+        duty: f32,
+    },
+    Error { msg: String },
+}
+
+pub enum Incoming {
+    Line(String),
+    Closed(String),
+}
+
+/// Al soltar el Link se cierra el canal y el hilo termina.
+pub struct Link {
+    pub tx: Sender<String>,
+    pub rx: Receiver<Incoming>,
+}
+
+pub fn connect(port_name: &str, ctx: egui::Context) -> serialport::Result<Link> {
+    let mut port = serialport::new(port_name, 115_200)
+        .timeout(Duration::from_millis(20))
+        .open()?;
+    // Evita dejar la DevKit en reset o en modo de carga.
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(false);
+
+    let (tx, commands) = channel::<String>();
+    let (events, rx) = channel::<Incoming>();
+
+    thread::spawn(move || {
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 256];
+        let reason = 'io: loop {
+            loop {
+                match commands.try_recv() {
+                    Ok(cmd) => {
+                        if let Err(e) = port.write_all(format!("{cmd}\n").as_bytes()) {
+                            break 'io e.to_string();
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+
+            match port.read(&mut chunk) {
+                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::TimedOut => {}
+                Err(e) => break e.to_string(),
+            }
+
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let bytes: Vec<u8> = pending.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                if !line.is_empty() {
+                    if events.send(Incoming::Line(line)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            // Basura sin salto de linea (p. ej. otra velocidad): se descarta.
+            if pending.len() > 4096 {
+                pending.clear();
+            }
+        };
+        let _ = events.send(Incoming::Closed(reason));
+        ctx.request_repaint();
+    });
+
+    Ok(Link { tx, rx })
+}
