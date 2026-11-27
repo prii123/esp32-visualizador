@@ -6,3 +6,5 @@ firmware/sdkconfig*.old
 *.db-wal
 exports/
 .vscode/
+ejemplos/*/.pio/
+ejemplos/*/sdkconfig.esp32dev

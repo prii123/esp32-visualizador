@@ -10,12 +10,14 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/uart.h"
+#include "driver/uart_vfs.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #define PORT UART_NUM_0
@@ -46,11 +48,14 @@ static struct {
     double duty; // porcentaje
 } pwm[PWM_SLOTS];
 
+static SemaphoreHandle_t send_lock;
+static bool observing;
+
 static adc_oneshot_unit_handle_t adc_units[2];
 static adc_cali_handle_t adc_calis[2];
 
 // Excluye 1 y 3 (USB), 6-11 (flash) y los numeros que no existen.
-static bool pin_allowed(int pin)
+bool pinmon_pin_allowed(int pin)
 {
     if (pin < 0 || pin > 39) return false;
     if (pin == 1 || pin == 3 || (pin >= 6 && pin <= 11)) return false;
@@ -58,15 +63,28 @@ static bool pin_allowed(int pin)
     return true;
 }
 
+bool pinmon_has_room(size_t bytes)
+{
+    size_t room = 0;
+    return send_lock != NULL && uart_get_tx_buffer_free_size(PORT, &room) == ESP_OK && room >= bytes;
+}
+
 void pinmon_send_line(const char *line)
 {
+    if (send_lock == NULL) return;
+    // El candado evita que dos tareas mezclen sus lineas.
+    xSemaphoreTake(send_lock, portMAX_DELAY);
     uart_write_bytes(PORT, line, strlen(line));
     uart_write_bytes(PORT, "\n", 1);
+    xSemaphoreGive(send_lock);
 }
 
 static void send_hello(void)
 {
-    pinmon_send_line("{\"evt\":\"hello\",\"fw\":\"pinmon\",\"ver\":3}");
+    char out[80];
+    snprintf(out, sizeof(out), "{\"evt\":\"hello\",\"fw\":\"pinmon\",\"ver\":4,\"mode\":\"%s\"}",
+             observing ? "observer" : "test");
+    pinmon_send_line(out);
 }
 
 static void send_error(const char *msg)
@@ -249,6 +267,10 @@ static void handle_command(const cJSON *root)
         return;
     }
     if (strcmp(cmd, "state") == 0) {
+        if (observing) {
+            pinmon_observer_state();
+            return;
+        }
         for (int p = 0; p < GPIO_NUM_MAX; p++) {
             if (modes[p] != M_OFF) send_pin(p);
         }
@@ -256,11 +278,21 @@ static void handle_command(const cJSON *root)
     }
 
     const cJSON *pin_item = cJSON_GetObjectItem(root, "pin");
-    if (!cJSON_IsNumber(pin_item) || !pin_allowed(pin_item->valueint)) {
+    if (!cJSON_IsNumber(pin_item) || !pinmon_pin_allowed(pin_item->valueint)) {
         send_error("pin no permitido");
         return;
     }
     int pin = pin_item->valueint;
+
+    // Observando, la app no puede cambiar nada de tu programa.
+    if (observing) {
+        if (strcmp(cmd, "capture") == 0 && pinmon_observer_watched(pin)) {
+            pinmon_capture(pin);
+        } else {
+            send_error("modo observador: solo se puede mirar");
+        }
+        return;
+    }
 
     if (strcmp(cmd, "mode") == 0) {
         const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(root, "mode"));
@@ -366,7 +398,11 @@ static void monitor_task(void *arg)
             }
         }
 
-        poll_pins();
+        if (observing) {
+            pinmon_observer_poll();
+        } else {
+            poll_pins();
+        }
     }
 }
 
@@ -389,14 +425,40 @@ static esp_err_t init_adc(void)
     return ESP_OK;
 }
 
+static esp_err_t start_common(void)
+{
+    if (send_lock != NULL) return ESP_ERR_INVALID_STATE;
+    // Tu programa puede haber instalado ya el driver de la consola.
+    if (!uart_is_driver_installed(PORT)) {
+        esp_err_t err = uart_driver_install(PORT, 1024, 4096, 0, NULL, 0);
+        if (err != ESP_OK) return err;
+    }
+    send_lock = xSemaphoreCreateMutex();
+    return send_lock != NULL ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static esp_err_t start_task(void)
+{
+    return xTaskCreate(monitor_task, "pinmon", 4096, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
 esp_err_t pinmon_start(void)
 {
-    esp_err_t err = uart_driver_install(PORT, 1024, 2048, 0, NULL, 0);
+    esp_err_t err = start_common();
     if (err != ESP_OK) return err;
     // Los avisos informativos de GPIO llenarian la consola y la base de datos.
     esp_log_level_set("gpio", ESP_LOG_WARN);
     err = init_adc();
-    if (err != ESP_OK) return err;
+    return err != ESP_OK ? err : start_task();
+}
 
-    return xTaskCreate(monitor_task, "pinmon", 4096, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+esp_err_t pinmon_start_observer(void)
+{
+    // No se inicia el ADC: queda libre para tu programa.
+    esp_err_t err = start_common();
+    if (err != ESP_OK) return err;
+    observing = true;
+    // printf pasa por el mismo driver y no corta los mensajes a medias.
+    uart_vfs_dev_use_driver(PORT);
+    return start_task();
 }

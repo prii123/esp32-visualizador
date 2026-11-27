@@ -8,11 +8,21 @@ use std::time::Duration;
 use eframe::egui;
 use serde::Deserialize;
 
+use crate::program::Task;
+
 /// Mensajes que envia el firmware.
 #[derive(Deserialize)]
 #[serde(tag = "evt", rename_all = "lowercase")]
 pub enum Event {
-    Hello { ver: u32 },
+    Hello {
+        ver: u32,
+        /// "test" u "observer".
+        #[serde(default)]
+        mode: String,
+    },
+    Watch { pin: u8, name: String },
+    Step { name: String, us: u64 },
+    Sys { uptime: u64, heap: u32, min_heap: u32, reset: String, tasks: Vec<Task> },
     Pin {
         pin: u8,
         mode: String,
@@ -83,7 +93,15 @@ pub fn connect(port_name: &str, ctx: egui::Context) -> serialport::Result<Link> 
 
             while let Some(end) = pending.iter().position(|&b| b == b'\n') {
                 let bytes: Vec<u8> = pending.drain(..=end).collect();
-                let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                let mut line = String::from_utf8_lossy(&bytes).trim().to_string();
+                // Un printf sin salto de linea queda pegado delante del mensaje.
+                if let Some(start) = line.find("{\"evt\"").filter(|&i| i > 0) {
+                    let message = line.split_off(start);
+                    if events.send(Incoming::Line(line)).is_err() {
+                        return;
+                    }
+                    line = message;
+                }
                 if !line.is_empty() {
                     if events.send(Incoming::Line(line)).is_err() {
                         return;

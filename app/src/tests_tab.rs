@@ -202,7 +202,7 @@ impl TestsTab {
             }
             ui.checkbox(&mut self.turn_off, "Apagar los pines al terminar");
             if !ready {
-                ui.label("Conecta la placa para ejecutar.");
+                ui.label("Para ejecutar, conecta la placa con el firmware de pruebas.");
             }
         });
         match self.runner.as_ref().and_then(Runner::finished) {

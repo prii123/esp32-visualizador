@@ -3,6 +3,7 @@ mod capture;
 mod db;
 mod history;
 mod link;
+mod program;
 mod scope;
 mod sequence;
 mod tests_tab;
@@ -17,6 +18,7 @@ use serde_json::json;
 use board::Slot;
 use capture::Capture;
 use link::{Event, Incoming, Link};
+use program::{Program, System};
 use scope::Scope;
 use tests_tab::TestsTab;
 use timeline::Timeline;
@@ -31,7 +33,7 @@ const MODES: [(&str, &str); 7] = [
     ("pwm", "PWM"),
 ];
 
-const FIRMWARE_VERSION: u32 = 3;
+const FIRMWARE_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -39,6 +41,7 @@ enum Tab {
     Timeline,
     Scope,
     Tests,
+    Program,
 }
 
 struct PinState {
@@ -69,6 +72,10 @@ struct App {
     timeline: Timeline,
     scope: Scope,
     tests: TestsTab,
+    /// El firmware es un programa tuyo: solo se mira.
+    observer: bool,
+    names: BTreeMap<u8, String>,
+    program: Program,
 }
 
 fn list_ports() -> Vec<String> {
@@ -82,6 +89,9 @@ impl App {
         let ports = list_ports();
         Self {
             tests: TestsTab::new(&db),
+            observer: false,
+            names: BTreeMap::new(),
+            program: Program::default(),
             db,
             port: ports.first().cloned().unwrap_or_default(),
             ports,
@@ -125,6 +135,9 @@ impl App {
     }
 
     fn record(&mut self, direction: &str, line: &str) {
+        if line.starts_with("{\"evt\":\"sys\"") {
+            return;
+        }
         if let Err(e) = self.db.log(self.session, direction, line) {
             self.print(format!("Error de SQLite: {e}"));
         }
@@ -151,6 +164,7 @@ impl App {
                     self.ready = false;
                     self.last_hello = Instant::now();
                     self.pins.clear();
+                    self.forget_program();
                     self.timeline.start_session();
                 }
                 Err(e) => self.print(format!("Error de SQLite: {e}")),
@@ -159,7 +173,14 @@ impl App {
         }
     }
 
+    fn forget_program(&mut self) {
+        self.observer = false;
+        self.names.clear();
+        self.program = Program::default();
+    }
+
     fn disconnect(&mut self) {
+        self.forget_program();
         self.timeline.live.stop();
         self.scope.reset_connection();
         self.tests.stop("se perdio la conexion");
@@ -189,7 +210,9 @@ impl App {
                     self.record("rx", &line);
                     // Lo que no es del protocolo (logs de arranque) solo se muestra.
                     match serde_json::from_str::<Event>(&line) {
-                        Ok(Event::Hello { ver }) => {
+                        Ok(Event::Hello { ver, mode }) => {
+                            self.forget_program();
+                            self.observer = mode == "observer";
                             if ver < FIRMWARE_VERSION {
                                 self.print("Firmware antiguo: vuelve a cargarlo en la placa.".into());
                             }
@@ -208,6 +231,14 @@ impl App {
                             if new_pwm && self.selected == Some(pin) {
                                 self.sync_pwm(pin);
                             }
+                        }
+                        Ok(Event::Watch { pin, name }) => {
+                            self.names.insert(pin, name);
+                        }
+                        Ok(Event::Step { name, us }) => self.program.step(name, us),
+                        Ok(Event::Sys { uptime, heap, min_heap, reset, tasks }) => {
+                            self.program.system =
+                                Some(System { uptime_ms: uptime, heap, min_heap, reset, tasks });
                         }
                         Ok(Event::Capture { pin, res, levels, edges }) => {
                             self.scope.receive(Capture::new(pin, res, &levels, &edges));
@@ -273,13 +304,26 @@ impl App {
                     }
                     _ => (format!("GPIO {pin}"), None),
                 };
+                // En modo observador se antepone el nombre que le diste.
+                let text = match self.names.get(&pin) {
+                    Some(name) => {
+                        let short: String = name.chars().take(8).collect();
+                        text.replacen(&format!("GPIO {pin}"), &format!("{pin} {short}"), 1)
+                    }
+                    None => text,
+                };
                 let mut button = egui::Button::new(text)
                     .min_size(size)
                     .selected(self.selected == Some(pin));
                 if let Some(color) = fill {
                     button = button.fill(color);
                 }
-                if ui.add_enabled(!board::is_reserved(pin), button).clicked() {
+                let hint = self.names.get(&pin).cloned();
+                let mut response = ui.add_enabled(!board::is_reserved(pin), button);
+                if let Some(name) = hint {
+                    response = response.on_hover_text(name);
+                }
+                if response.clicked() {
                     self.selected = Some(pin);
                     self.sync_pwm(pin);
                 }
@@ -293,6 +337,24 @@ impl App {
             return;
         };
         ui.heading(format!("GPIO {pin}"));
+        if self.observer {
+            match self.names.get(&pin) {
+                Some(name) => {
+                    ui.label(RichText::new(name).strong());
+                    let mode = self.pins.get(&pin).map_or("sin datos", |s| s.mode.as_str());
+                    ui.label(format!("Modo: {mode}"));
+                    if mode == "adc" {
+                        let mv = self.pins.get(&pin).map_or(0, |s| s.mv);
+                        ui.label(RichText::new(format!("{:.2} V", mv as f32 / 1000.0)).size(32.0));
+                    }
+                }
+                None => {
+                    ui.label("Tu programa no observa este pin.");
+                }
+            }
+            ui.label("Modo observador: la app no cambia nada.");
+            return;
+        }
         if board::is_strapping(pin) {
             ui.colored_label(Color32::YELLOW, "Afecta el arranque: cuidado con lo que conectes.");
         }
@@ -410,6 +472,7 @@ impl eframe::App for App {
                     (None, _) if self.ports.is_empty() => "No hay puertos: conecta la placa",
                     (None, _) => "Sin conexion",
                     (Some(_), false) => "Esperando al firmware...",
+                    (Some(_), true) if self.observer => "Conectado (observando tu programa)",
                     (Some(_), true) => "Conectado",
                 });
             });
@@ -439,6 +502,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Timeline, "Linea de tiempo");
                 ui.selectable_value(&mut self.tab, Tab::Scope, "Onda");
                 ui.selectable_value(&mut self.tab, Tab::Tests, "Pruebas");
+                ui.selectable_value(&mut self.tab, Tab::Program, "Programa");
             });
             ui.separator();
             match self.tab {
@@ -452,7 +516,13 @@ impl eframe::App for App {
                     return;
                 }
                 Tab::Tests => {
-                    egui::ScrollArea::both().show(ui, |ui| self.tests.ui(ui, &self.db, self.ready));
+                    // Una prueba manda comandos, y observando no se admiten.
+                    let can_run = self.ready && !self.observer;
+                    egui::ScrollArea::both().show(ui, |ui| self.tests.ui(ui, &self.db, can_run));
+                    return;
+                }
+                Tab::Program => {
+                    egui::ScrollArea::both().show(ui, |ui| self.program.ui(ui));
                     return;
                 }
             }
