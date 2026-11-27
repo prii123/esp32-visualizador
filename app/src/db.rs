@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, Result};
 
 use crate::history::History;
 use crate::link::Event;
+use crate::sequence::Step;
 
 pub struct SessionInfo {
     pub id: i64,
@@ -35,6 +36,19 @@ impl Db {
                  pin        INTEGER,
                  value      INTEGER,
                  raw        TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sequences (
+                 id    INTEGER PRIMARY KEY,
+                 name  TEXT NOT NULL,
+                 steps TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS runs (
+                 id          INTEGER PRIMARY KEY,
+                 sequence_id INTEGER,
+                 name        TEXT NOT NULL,
+                 at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+                 passed      INTEGER NOT NULL,
+                 detail      TEXT NOT NULL
              );",
         )?;
         Ok(Self { conn })
@@ -44,6 +58,56 @@ impl Db {
         self.conn
             .execute("INSERT INTO sessions (port) VALUES (?1)", params![port])?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn sequences(&self) -> Result<Vec<(i64, String)>> {
+        let mut query = self.conn.prepare("SELECT id, name FROM sequences ORDER BY name")?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    pub fn load_sequence(&self, id: i64) -> Result<Vec<Step>> {
+        let text: String = self
+            .conn
+            .query_row("SELECT steps FROM sequences WHERE id = ?1", params![id], |r| r.get(0))?;
+        serde_json::from_str(&text)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+    }
+
+    /// Actualiza la secuencia `id`, o crea una nueva. Devuelve su id.
+    pub fn save_sequence(&self, id: Option<i64>, name: &str, steps: &[Step]) -> Result<i64> {
+        let text = serde_json::to_string(steps)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        match id {
+            Some(id) => {
+                self.conn.execute(
+                    "UPDATE sequences SET name = ?1, steps = ?2 WHERE id = ?3",
+                    params![name, text, id],
+                )?;
+                Ok(id)
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO sequences (name, steps) VALUES (?1, ?2)",
+                    params![name, text],
+                )?;
+                Ok(self.conn.last_insert_rowid())
+            }
+        }
+    }
+
+    /// Los resultados anteriores se conservan en `runs`.
+    pub fn delete_sequence(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM sequences WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn record_run(&self, sequence: Option<i64>, name: &str, passed: bool, detail: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO runs (sequence_id, name, passed, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![sequence, name, passed, detail],
+        )?;
+        Ok(())
     }
 
     /// Ultimas sesiones que recibieron datos de pines.

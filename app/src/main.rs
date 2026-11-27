@@ -4,6 +4,8 @@ mod db;
 mod history;
 mod link;
 mod scope;
+mod sequence;
+mod tests_tab;
 mod timeline;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -16,6 +18,7 @@ use board::Slot;
 use capture::Capture;
 use link::{Event, Incoming, Link};
 use scope::Scope;
+use tests_tab::TestsTab;
 use timeline::Timeline;
 
 const MODES: [(&str, &str); 7] = [
@@ -35,6 +38,7 @@ enum Tab {
     Board,
     Timeline,
     Scope,
+    Tests,
 }
 
 struct PinState {
@@ -64,6 +68,7 @@ struct App {
     tab: Tab,
     timeline: Timeline,
     scope: Scope,
+    tests: TestsTab,
 }
 
 fn list_ports() -> Vec<String> {
@@ -76,6 +81,7 @@ impl App {
     fn new(db: db::Db) -> Self {
         let ports = list_ports();
         Self {
+            tests: TestsTab::new(&db),
             db,
             port: ports.first().cloned().unwrap_or_default(),
             ports,
@@ -156,6 +162,7 @@ impl App {
     fn disconnect(&mut self) {
         self.timeline.live.stop();
         self.scope.reset_connection();
+        self.tests.stop("se perdio la conexion");
         self.link = None;
         self.ready = false;
         self.pins.clear();
@@ -188,6 +195,7 @@ impl App {
                             }
                             self.ready = true;
                             self.pins.clear();
+                            self.tests.stop("la placa se reinicio");
                             self.send(json!({"cmd": "state"}));
                         }
                         Ok(Event::Pin { pin, mode, value, mv, freq, duty, t }) => {
@@ -196,6 +204,7 @@ impl App {
                             let new_pwm = mode == "pwm"
                                 && self.pins.get(&pin).map_or(true, |s| s.mode != "pwm");
                             self.pins.insert(pin, PinState { mode, value, mv, freq, duty });
+                            self.tests.on_pin(pin, &self.pins);
                             if new_pwm && self.selected == Some(pin) {
                                 self.sync_pwm(pin);
                             }
@@ -203,7 +212,10 @@ impl App {
                         Ok(Event::Capture { pin, res, levels, edges }) => {
                             self.scope.receive(Capture::new(pin, res, &levels, &edges));
                         }
-                        Ok(Event::Error { msg }) => self.print(format!("La ESP32 dice: {msg}")),
+                        Ok(Event::Error { msg }) => {
+                            self.tests.on_error(&msg);
+                            self.print(format!("La ESP32 dice: {msg}"));
+                        }
                         Err(_) => {}
                     }
                 }
@@ -222,7 +234,7 @@ impl App {
 
     fn scope_tab(&mut self, ui: &mut egui::Ui) {
         let state = self.selected.and_then(|p| self.pins.get(&p));
-        let can_capture = self.ready && state.is_some_and(|s| s.mode != "off" && s.mode != "adc");
+        let can_capture = self.ready && !self.tests.is_running() && state.is_some_and(|s| s.mode != "off" && s.mode != "adc");
         let configured = state.filter(|s| s.mode == "pwm").map(|s| (s.freq, s.duty));
         let selected = self.selected;
         let request = egui::ScrollArea::vertical()
@@ -289,7 +301,7 @@ impl App {
         }
 
         let current = self.pins.get(&pin).map_or("off", |s| s.mode.as_str()).to_string();
-        ui.add_enabled_ui(self.ready, |ui| {
+        ui.add_enabled_ui(self.ready && !self.tests.is_running(), |ui| {
             ui.label("Modo");
             for (mode, label) in MODES {
                 let valid = match mode {
@@ -370,7 +382,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.scan_ports();
         self.poll();
-        ctx.request_repaint_after(Duration::from_millis(200));
+        for command in self.tests.tick(&self.db, &self.pins) {
+            self.send(command);
+        }
+        let wait = if self.tests.is_running() { 20 } else { 200 };
+        ctx.request_repaint_after(Duration::from_millis(wait));
 
         egui::TopBottomPanel::top("connection").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -422,6 +438,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Board, "Placa");
                 ui.selectable_value(&mut self.tab, Tab::Timeline, "Linea de tiempo");
                 ui.selectable_value(&mut self.tab, Tab::Scope, "Onda");
+                ui.selectable_value(&mut self.tab, Tab::Tests, "Pruebas");
             });
             ui.separator();
             match self.tab {
@@ -432,6 +449,10 @@ impl eframe::App for App {
                 }
                 Tab::Scope => {
                     self.scope_tab(ui);
+                    return;
+                }
+                Tab::Tests => {
+                    egui::ScrollArea::both().show(ui, |ui| self.tests.ui(ui, &self.db, self.ready));
                     return;
                 }
             }
