@@ -243,6 +243,7 @@ impl Scope {
             let wanted = |f: &dyn Fn(u32, f64) -> String| {
                 configured.map_or("--".to_string(), |(hz, duty)| f(hz, f64::from(duty)))
             };
+            let vmax = f64::from(crate::board::current().vmax());
             let rows = [
                 ("Frecuencia", format!("{:.2} Hz", a.frequency), wanted(&|hz, _| format!("{hz} Hz"))),
                 ("Ciclo", format!("{:.2} %", a.duty_percent), wanted(&|_, d| format!("{d:.1} %"))),
@@ -258,8 +259,8 @@ impl Scope {
                 ),
                 (
                     "Voltaje promedio estimado",
-                    format!("{:.2} V", 3.3 * a.duty_percent / 100.0),
-                    wanted(&|_, d| format!("{:.2} V", 3.3 * d / 100.0)),
+                    format!("{:.2} V", vmax * a.duty_percent / 100.0),
+                    wanted(&|_, d| format!("{:.2} V", vmax * d / 100.0)),
                 ),
             ];
             for (name, measured, target) in rows {

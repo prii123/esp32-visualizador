@@ -101,7 +101,11 @@ impl Program {
             sys.reset
         ));
         if sys.tasks.is_empty() {
-            ui.label("Sin lista de tareas: activa CONFIG_FREERTOS_USE_TRACE_FACILITY=y.");
+            ui.label(if crate::board::current() == crate::board::Board::Esp8266 {
+                "El ESP8266 con Arduino no tiene lista de tareas."
+            } else {
+                "Sin lista de tareas: activa CONFIG_FREERTOS_USE_TRACE_FACILITY=y."
+            });
             return;
         }
         egui::Grid::new("tareas").striped(true).spacing([24.0, 4.0]).show(ui, |ui| {

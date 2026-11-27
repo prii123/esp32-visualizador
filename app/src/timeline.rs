@@ -220,7 +220,7 @@ impl Timeline {
         ui.label("Analogico (voltios)");
         plot("analogico").show(ui, |plot_ui| {
             if let Some((from, to)) = x_range {
-                plot_ui.set_plot_bounds(PlotBounds::from_min_max([from, -0.1], [to, 3.4]));
+                plot_ui.set_plot_bounds(PlotBounds::from_min_max([from, -0.1], [to, f64::from(crate::board::current().vmax()) + 0.1]));
             }
             for &pin in &analog {
                 draw(plot_ui, history, pin, Kind::Analog, end, 0.0);

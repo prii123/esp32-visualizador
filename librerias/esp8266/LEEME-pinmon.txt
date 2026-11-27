@@ -1,0 +1,27 @@
+pinmon para ESP8266 (PlatformIO, framework Arduino)
+
+1. Extrae este ZIP en la carpeta raiz de tu proyecto (donde esta platformio.ini).
+   La libreria queda en lib/pinmon.
+2. En tu codigo:
+
+     #include "pinmon.h"
+
+     pinmon_start_observer();            // una vez, en setup()
+     pinmon_watch(D1, "bomba");          // pin a observar
+     pinmon_step("leyendo");             // por donde va el programa
+     pinmon_report_mv(A0, mv);           // voltaje que tu hayas leido
+     pinmon_report_pwm(D5, 1000, 40);    // lo que configuraste con analogWrite
+
+3. Carga, cierra el monitor serie, abre la app, elige NodeMCU V3 y conecta.
+
+Usa Serial a 115200: no la leas ni cambies su velocidad.
+Ejemplo completo: lib/pinmon/examples/basico/main.cpp
+
+ESP-NOW (indicadores TX/RX): avisa desde tus propios callbacks.
+
+  void alEnviar(uint8_t *mac, uint8_t estado) {
+    pinmon_espnow_sent(mac, estado == 0);
+  }
+  void alRecibir(uint8_t *mac, uint8_t *datos, uint8_t len) {
+    pinmon_espnow_received(mac, len);
+  }

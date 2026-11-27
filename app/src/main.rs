@@ -2,9 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod board;
+mod board_view;
 mod capture;
 mod db;
+mod espnow;
 mod history;
+mod library;
 mod link;
 mod program;
 mod scope;
@@ -18,8 +21,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
 
-use board::{Board, Slot};
+use board::Board;
 use capture::Capture;
+use espnow::EspNow;
+use library::LibraryTab;
 use link::{Event, Incoming, Link};
 use program::{Program, System};
 use scope::Scope;
@@ -45,6 +50,7 @@ enum Tab {
     Scope,
     Tests,
     Program,
+    Library,
 }
 
 struct PinState {
@@ -79,6 +85,9 @@ struct App {
     observer: bool,
     names: BTreeMap<u8, String>,
     program: Program,
+    library: LibraryTab,
+    /// None hasta que tu programa informe actividad.
+    espnow: Option<EspNow>,
 }
 
 fn list_ports() -> Vec<String> {
@@ -95,6 +104,8 @@ impl App {
             observer: false,
             names: BTreeMap::new(),
             program: Program::default(),
+            library: LibraryTab::default(),
+            espnow: None,
             db,
             port: ports.first().cloned().unwrap_or_default(),
             ports,
@@ -159,7 +170,8 @@ impl App {
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
-        match link::connect(&self.port, ctx.clone()) {
+        // La velocidad sale de la placa elegida en el selector.
+        match link::connect(&self.port, board::current().baud(), ctx.clone()) {
             Ok(link) => match self.db.new_session(&self.port) {
                 Ok(id) => {
                     self.session = id;
@@ -187,6 +199,7 @@ impl App {
         self.observer = false;
         self.names.clear();
         self.program = Program::default();
+        self.espnow = None;
     }
 
     fn disconnect(&mut self) {
@@ -251,6 +264,13 @@ impl App {
                             self.program.system =
                                 Some(System { uptime_ms: uptime, heap, min_heap, reset, tasks });
                         }
+                        Ok(Event::Espnow { tx, fail, rx, tx_peer, rx_peer, rx_len }) => {
+                            let activity = self.espnow.get_or_insert_with(EspNow::default);
+                            activity.update(tx, fail, rx);
+                            activity.tx_peer = tx_peer;
+                            activity.rx_peer = rx_peer;
+                            activity.rx_len = rx_len;
+                        }
                         Ok(Event::Capture { pin, res, levels, edges }) => {
                             self.scope.receive(Capture::new(pin, res, &levels, &edges));
                         }
@@ -277,7 +297,8 @@ impl App {
     fn scope_tab(&mut self, ui: &mut egui::Ui) {
         let state = self.selected.and_then(|p| self.pins.get(&p));
         let can_capture = self.ready && !self.tests.is_running() && state.is_some_and(|s| s.mode != "off" && s.mode != "adc")
-            && self.selected.is_some_and(|p| board::current().can_capture(p));
+            && self.selected.is_some_and(|p| board::current().can_capture(p))
+            && !(self.observer && board::current() == Board::Esp8266);
         let configured = state.filter(|s| s.mode == "pwm").map(|s| (s.freq, s.duty));
         let selected = self.selected;
         let request = egui::ScrollArea::vertical()
@@ -285,63 +306,6 @@ impl App {
             .inner;
         if let (true, Some(pin)) = (request, selected) {
             self.send(json!({"cmd": "capture", "pin": pin}));
-        }
-    }
-
-    fn pin_button(&mut self, ui: &mut egui::Ui, slot: Slot) {
-        let size = egui::vec2(170.0, 26.0);
-        match slot {
-            Slot::Fixed(name) => {
-                ui.add_enabled(false, egui::Button::new(name).min_size(size));
-            }
-            Slot::Gpio(pin) => {
-                let board = board::current();
-                let name = board.label(pin);
-                let (text, fill) = match self.pins.get(&pin) {
-                    _ if board.is_reserved(pin) => (format!("{name}  USB"), None),
-                    Some(s) if s.mode == "adc" => (
-                        format!("{name}  ADC  {:.2} V", s.mv as f32 / 1000.0),
-                        Some(Color32::from_rgb(40, 90, 160)),
-                    ),
-                    Some(s) if s.mode == "pwm" => (
-                        format!("{name}  PWM  {:.1}%", s.duty),
-                        Some(Color32::from_rgb(150, 90, 30)),
-                    ),
-                    Some(s) if s.mode != "off" => {
-                        let dir = if s.mode == "output" { "OUT" } else { "IN" };
-                        let (level, color) = if s.value == 1 {
-                            ("HIGH", Color32::from_rgb(30, 140, 70))
-                        } else {
-                            ("LOW", Color32::from_rgb(70, 70, 90))
-                        };
-                        (format!("{name}  {dir}  {level}"), Some(color))
-                    }
-                    _ => (name.clone(), None),
-                };
-                // En modo observador se antepone el nombre que le diste.
-                let text = match self.names.get(&pin) {
-                    Some(name) => {
-                        let short: String = name.chars().take(8).collect();
-                        text.replacen(&board.label(pin), &format!("{pin} {short}"), 1)
-                    }
-                    None => text,
-                };
-                let mut button = egui::Button::new(text)
-                    .min_size(size)
-                    .selected(self.selected == Some(pin));
-                if let Some(color) = fill {
-                    button = button.fill(color);
-                }
-                let hint = self.names.get(&pin).cloned();
-                let mut response = ui.add_enabled(!board.is_reserved(pin), button);
-                if let Some(name) = hint {
-                    response = response.on_hover_text(name);
-                }
-                if response.clicked() {
-                    self.selected = Some(pin);
-                    self.sync_pwm(pin);
-                }
-            }
         }
     }
 
@@ -409,26 +373,32 @@ impl App {
         let Some(state) = self.pins.get(&pin) else { return };
         let volts = state.mv as f32 / 1000.0;
         ui.label(RichText::new(format!("{volts:.2} V")).size(32.0));
-        ui.add(egui::ProgressBar::new(volts / 3.3));
+        let vmax = board::current().vmax();
+        ui.add(egui::ProgressBar::new(volts / vmax));
         ui.label(format!("Lectura cruda: {} de {}", state.value, board::current().adc_max()));
-        ui.label("Aproximado: pierde precision cerca de 0 V y de 3.3 V.");
-        ui.colored_label(Color32::YELLOW, "Nunca mas de 3.3 V en el pin.");
+        ui.label(format!("Aproximado, sobre una referencia de {vmax} V."));
+        ui.colored_label(Color32::YELLOW, format!("Nunca mas de {vmax} V en el pin."));
     }
 
     fn pwm_controls(&mut self, ui: &mut egui::Ui, pin: u8) {
         ui.label("Frecuencia");
-        let freq = ui.add(
-            egui::Slider::new(&mut self.pwm_freq, 1..=board::current().pwm_max_hz())
-                .logarithmic(true)
-                .suffix(" Hz"),
-        );
+        let fixed = board::current().fixed_pwm_hz(pin);
+        if let Some(hz) = fixed {
+            self.pwm_freq = hz;
+        }
+        let slider = egui::Slider::new(&mut self.pwm_freq, 1..=board::current().pwm_max_hz())
+            .logarithmic(true)
+            .suffix(" Hz");
+        let freq = ui.add_enabled(fixed.is_none(), slider);
         ui.label("Ciclo de trabajo");
         let duty = ui.add(
             egui::Slider::new(&mut self.pwm_duty, 0.0..=100.0)
                 .fixed_decimals(1)
                 .suffix(" %"),
         );
-        let servo = ui.button("Preajuste servo (50 Hz, centro)").clicked();
+        let servo = ui
+            .add_enabled(fixed.is_none(), egui::Button::new("Preajuste servo (50 Hz, centro)"))
+            .clicked();
         if servo {
             self.pwm_freq = 50;
             self.pwm_duty = 7.5;
@@ -501,7 +471,7 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::bottom("console")
             .resizable(true)
-            .default_height(160.0)
+            .default_height(130.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
@@ -524,6 +494,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Scope, "Onda");
                 ui.selectable_value(&mut self.tab, Tab::Tests, "Pruebas");
                 ui.selectable_value(&mut self.tab, Tab::Program, "Programa");
+                ui.selectable_value(&mut self.tab, Tab::Library, "Libreria");
             });
             ui.separator();
             match self.tab {
@@ -543,21 +514,27 @@ impl eframe::App for App {
                     return;
                 }
                 Tab::Program => {
-                    egui::ScrollArea::both().show(ui, |ui| self.program.ui(ui));
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        if let Some(activity) = &self.espnow {
+                            ui.label(activity.summary());
+                            ui.separator();
+                        }
+                        self.program.ui(ui);
+                    });
+                    return;
+                }
+                Tab::Library => {
+                    egui::ScrollArea::both().show(ui, |ui| self.library.ui(ui, board::current()));
                     return;
                 }
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading(board::current().name());
-                egui::Grid::new("board").spacing([40.0, 4.0]).show(ui, |ui| {
-                    let (left, right) = board::current().layout();
-                    for (left, right) in left.into_iter().zip(right) {
-                        self.pin_button(ui, left);
-                        self.pin_button(ui, right);
-                        ui.end_row();
-                    }
-                });
-                ui.label("USB abajo");
+            egui::ScrollArea::both().show(ui, |ui| {
+                let board = board::current();
+                ui.vertical_centered(|ui| ui.heading(board.name()));
+                if let Some(pin) = board_view::show(ui, board, &self.pins, &self.names, self.selected, self.espnow.as_ref()) {
+                    self.selected = Some(pin);
+                    self.sync_pwm(pin);
+                }
             });
         });
     }
@@ -566,11 +543,11 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let db = db::Db::open("esp32-monitor.db").expect("no se pudo abrir la base de datos");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 760.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1120.0, 820.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Monitor ESP32 / ESP8266",
+        "Monitor de pines",
         options,
         Box::new(|_cc| Ok(Box::new(App::new(db)))),
     )

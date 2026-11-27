@@ -16,6 +16,9 @@ if (-not (Test-Path $cargo)) {
     exit 1
 }
 
+# La app lleva dentro los ZIP: se actualizan antes de compilar.
+& (Join-Path $root 'generar-librerias.ps1')
+
 Push-Location (Join-Path $root 'app')
 try {
     # cargo escribe su progreso en stderr; solo importa el codigo de salida.

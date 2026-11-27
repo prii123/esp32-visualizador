@@ -1,0 +1,9 @@
+app/target/
+**/.pio/
+librerias/zip/
+librerias_zip/
+exports/
+*.db
+*.exe
+firmware/sdkconfig*
+**/.vscode/

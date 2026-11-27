@@ -1,4 +1,7 @@
 #pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "esp_err.h"
 
 // Modo pruebas: la app controla los pines.
@@ -37,3 +40,7 @@ esp_err_t pinmon_start_observer(void);
 void pinmon_watch(int pin, const char *name);
 void pinmon_report_mv(int pin, int mv);
 void pinmon_step(const char *name);
+
+// ESP-NOW: llamalas desde TUS callbacks; solo cuentan, no envian nada ahi.
+void pinmon_espnow_sent(const uint8_t *mac, bool ok);
+void pinmon_espnow_received(const uint8_t *mac, int len);

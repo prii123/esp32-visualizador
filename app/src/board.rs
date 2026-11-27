@@ -8,6 +8,10 @@ pub enum Board {
     Esp32,
     /// NodeMCU V3 (Lolin) con ESP8266.
     Esp8266,
+    /// Arduino Nano (ATmega328P).
+    Nano,
+    /// ATmega328P suelto (DIP-28) con su reloj interno de 8 MHz.
+    Atmega328,
 }
 
 #[derive(Clone, Copy)]
@@ -26,10 +30,7 @@ pub const A0: u8 = 17;
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 pub fn current() -> Board {
-    match CURRENT.load(Ordering::Relaxed) {
-        0 => Board::Esp32,
-        _ => Board::Esp8266,
-    }
+    Board::ALL[usize::from(CURRENT.load(Ordering::Relaxed))]
 }
 
 pub fn set_current(board: Board) {
@@ -37,14 +38,16 @@ pub fn set_current(board: Board) {
 }
 
 impl Board {
-    pub const ALL: [Board; 2] = [Board::Esp32, Board::Esp8266];
+    /// En el mismo orden que las variantes.
+    pub const ALL: [Board; 4] = [Board::Esp32, Board::Esp8266, Board::Nano, Board::Atmega328];
 
     /// Segun el campo "board" del saludo; el firmware de ESP32 no lo envia.
     pub fn from_id(id: &str) -> Self {
-        if id == "esp8266" {
-            Board::Esp8266
-        } else {
-            Board::Esp32
+        match id {
+            "esp8266" => Board::Esp8266,
+            "nano" => Board::Nano,
+            "atmega328" => Board::Atmega328,
+            _ => Board::Esp32,
         }
     }
 
@@ -52,34 +55,105 @@ impl Board {
         match self {
             Board::Esp32 => "ESP32 DevKit V1",
             Board::Esp8266 => "NodeMCU V3 (ESP8266)",
+            Board::Nano => "Arduino Nano",
+            Board::Atmega328 => "ATmega328P (chip)",
         }
     }
 
     /// Columnas izquierda y derecha, con el USB hacia abajo.
-    pub fn layout(self) -> ([Slot; 15], [Slot; 15]) {
-        match self {
+    pub fn layout(self) -> (Vec<Slot>, Vec<Slot>) {
+        let (left, right): (&[Slot], &[Slot]) = match self {
             Board::Esp32 => (
-                [
+                &[
                     Fixed("EN"), Gpio(36), Gpio(39), Gpio(34), Gpio(35), Gpio(32), Gpio(33), Gpio(25),
                     Gpio(26), Gpio(27), Gpio(14), Gpio(12), Gpio(13), Fixed("GND"), Fixed("VIN"),
                 ],
-                [
+                &[
                     Gpio(23), Gpio(22), Gpio(1), Gpio(3), Gpio(21), Gpio(19), Gpio(18), Gpio(5),
                     Gpio(17), Gpio(16), Gpio(4), Gpio(2), Gpio(15), Fixed("GND"), Fixed("3V3"),
                 ],
             ),
             Board::Esp8266 => (
-                [
+                &[
                     Gpio(A0), Fixed("RSV"), Fixed("RSV"), Fixed("SD3 (memoria)"), Fixed("SD2 (memoria)"),
                     Fixed("SD1 (memoria)"), Fixed("CMD (memoria)"), Fixed("SD0 (memoria)"),
                     Fixed("CLK (memoria)"), Fixed("GND"), Fixed("3V3"), Fixed("EN"), Fixed("RST"),
                     Fixed("GND"), Fixed("VIN"),
                 ],
-                [
+                &[
                     Gpio(16), Gpio(5), Gpio(4), Gpio(0), Gpio(2), Fixed("3V3"), Fixed("GND"), Gpio(14),
                     Gpio(12), Gpio(13), Gpio(15), Gpio(3), Gpio(1), Fixed("GND"), Fixed("3V3"),
                 ],
             ),
+            // USB hacia arriba. A0-A7 son los numeros 14-21.
+            Board::Nano => (
+                &[
+                    Gpio(13), Fixed("3V3"), Fixed("AREF"), Gpio(14), Gpio(15), Gpio(16), Gpio(17),
+                    Gpio(18), Gpio(19), Gpio(20), Gpio(21), Fixed("5V"), Fixed("RST"), Fixed("GND"),
+                    Fixed("VIN"),
+                ],
+                &[
+                    Gpio(12), Gpio(11), Gpio(10), Gpio(9), Gpio(8), Gpio(7), Gpio(6), Gpio(5),
+                    Gpio(4), Gpio(3), Gpio(2), Fixed("GND"), Fixed("RST"), Gpio(0), Gpio(1),
+                ],
+            ),
+            // Muesca hacia arriba: patas 1-14 a la izquierda y 28-15 a la derecha.
+            Board::Atmega328 => (
+                &[
+                    Fixed("1  RESET"), Gpio(0), Gpio(1), Gpio(2), Gpio(3), Gpio(4), Fixed("7  VCC"),
+                    Fixed("8  GND"), Fixed("9  (sin usar)"), Fixed("10  (sin usar)"), Gpio(5), Gpio(6),
+                    Gpio(7), Gpio(8),
+                ],
+                &[
+                    Gpio(19), Gpio(18), Gpio(17), Gpio(16), Gpio(15), Gpio(14), Fixed("22  GND"),
+                    Fixed("21  AREF"), Fixed("20  AVCC"), Gpio(13), Gpio(12), Gpio(11), Gpio(10),
+                    Gpio(9),
+                ],
+            ),
+        };
+        (left.to_vec(), right.to_vec())
+    }
+
+    fn is_avr(self) -> bool {
+        matches!(self, Board::Nano | Board::Atmega328)
+    }
+
+    /// Pata fisica del DIP-28.
+    fn leg(pin: u8) -> u8 {
+        match pin {
+            0..=4 => pin + 2,
+            5..=7 => pin + 6,
+            8..=13 => pin + 6,
+            _ => pin + 9,
+        }
+    }
+
+    /// Voltaje maximo que mide y admite la placa.
+    pub fn vmax(self) -> f32 {
+        if self.is_avr() {
+            5.0
+        } else {
+            3.3
+        }
+    }
+
+    /// Frecuencia de los pines PWM que no se pueden ajustar.
+    pub fn fixed_pwm_hz(self, pin: u8) -> Option<u32> {
+        let hz = match (self.is_avr(), pin) {
+            (true, 5 | 6) => 976,
+            (true, 3 | 11) => 490,
+            _ => return None,
+        };
+        // El chip a 8 MHz va a la mitad.
+        Some(if self == Board::Atmega328 { hz / 2 } else { hz })
+    }
+
+    /// Velocidad del puerto serie de su firmware.
+    pub fn baud(self) -> u32 {
+        if self == Board::Atmega328 {
+            38_400
+        } else {
+            115_200
         }
     }
 
@@ -102,6 +176,13 @@ impl Board {
         if self == Board::Esp32 {
             return format!("GPIO {pin}");
         }
+        if self.is_avr() {
+            let name = if pin < 14 { format!("D{pin}") } else { format!("A{}", pin - 14) };
+            return match self {
+                Board::Atmega328 => format!("{name} (pata {})", Self::leg(pin)),
+                _ => name,
+            };
+        }
         let printed = match pin {
             16 => "D0",
             5 => "D1",
@@ -122,7 +203,11 @@ impl Board {
 
     /// Pines usados por la comunicacion USB.
     pub fn is_reserved(self, pin: u8) -> bool {
-        pin == 1 || pin == 3
+        if self.is_avr() {
+            pin <= 1
+        } else {
+            pin == 1 || pin == 3
+        }
     }
 
     pub fn supports(self, pin: u8, mode: &str) -> bool {
@@ -140,12 +225,24 @@ impl Board {
                 (_, "input_pullup") => pin != 16,
                 _ => true,
             },
+            Board::Nano | Board::Atmega328 => match mode {
+                "off" => true,
+                "adc" => pin >= 14,
+                "pwm" => matches!(pin, 3 | 5 | 6 | 9 | 10 | 11),
+                "input_pulldown" => false,
+                // A6 y A7 solo son analogicos.
+                _ => pin < 20,
+            },
         }
     }
 
     pub fn can_capture(self, pin: u8) -> bool {
-        // GPIO16 y A0 del ESP8266 no tienen interrupciones.
-        self == Board::Esp32 || (pin != 16 && pin != A0)
+        match self {
+            Board::Esp32 => true,
+            // GPIO16 y A0 no tienen interrupciones.
+            Board::Esp8266 => pin != 16 && pin != A0,
+            _ => pin < 20,
+        }
     }
 
     /// Advertencia que conviene mostrar sobre este pin.
@@ -158,6 +255,10 @@ impl Board {
             (Board::Esp8266, 15) => Some("Debe estar en LOW al arrancar."),
             (Board::Esp8266, 16) => Some("Sin pull-up ni interrupciones. LED: se enciende con LOW."),
             (Board::Esp8266, A0) => Some("Unica entrada analogica."),
+            (Board::Nano, 13) => Some("Tiene el LED integrado."),
+            (Board::Nano | Board::Atmega328, 9 | 10) => Some("PWM ajustable; 9 y 10 comparten la frecuencia."),
+            (Board::Nano | Board::Atmega328, 3 | 5 | 6 | 11) => Some("PWM de frecuencia fija."),
+            (Board::Nano | Board::Atmega328, 20 | 21) => Some("Solo entrada analogica."),
             _ => None,
         }
     }
@@ -165,14 +266,14 @@ impl Board {
     pub fn adc_max(self) -> u16 {
         match self {
             Board::Esp32 => 4095,
-            Board::Esp8266 => 1023,
+            _ => 1023,
         }
     }
 
     pub fn pwm_max_hz(self) -> u32 {
         match self {
-            Board::Esp32 => 40_000,
             Board::Esp8266 => 10_000,
+            _ => 40_000,
         }
     }
 
@@ -181,6 +282,7 @@ impl Board {
         match self {
             Board::Esp32 => (23, 22, "input_pulldown"),
             Board::Esp8266 => (5, 4, "input_pullup"),
+            Board::Nano | Board::Atmega328 => (8, 7, "input_pullup"),
         }
     }
 }
@@ -205,6 +307,19 @@ mod tests {
         assert!(!Board::Esp8266.supports(5, "input_pulldown"));
         assert_eq!(Board::Esp8266.label(2), "D4 (IO2)");
         assert_eq!(Board::Esp8266.usable_pins(), vec![0, 2, 4, 5, 12, 13, 14, 15, 16, A0]);
+        assert_eq!(Board::Nano.label(14), "A0");
+        assert_eq!((Board::Nano.fixed_pwm_hz(5), Board::Atmega328.fixed_pwm_hz(5)), (Some(976), Some(488)));
+        assert_eq!((Board::Atmega328.baud(), Board::Nano.baud()), (38_400, 115_200));
+        assert_eq!(Board::Atmega328.label(13), "D13 (pata 19)");
+        assert_eq!(Board::Atmega328.label(5), "D5 (pata 11)");
+        assert_eq!(Board::Atmega328.label(14), "A0 (pata 23)");
+        assert!(Board::Nano.supports(20, "adc") && !Board::Nano.supports(20, "output"));
+        assert!(!Board::Nano.supports(4, "pwm") && Board::Nano.supports(9, "pwm"));
+        // El DIP-28 no tiene A6 ni A7.
+        assert!(!Board::Atmega328.usable_pins().contains(&20));
+        for (index, board) in Board::ALL.into_iter().enumerate() {
+            assert_eq!(index, board as usize);
+        }
         for board in Board::ALL {
             let (out, input, mode) = board.example();
             assert!(board.supports(out, "output") && board.supports(input, mode));

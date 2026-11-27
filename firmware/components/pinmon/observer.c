@@ -36,6 +36,15 @@ typedef struct {
 
 static watch_t watches[GPIO_NUM_MAX];
 
+// ESP-NOW: los callbacks solo anotan; la tarea del monitor envia el resumen.
+static struct {
+    uint32_t tx, fail, rx;
+    uint8_t tx_peer[6], rx_peer[6];
+    int rx_len;
+    bool dirty;
+} espnow;
+static portMUX_TYPE espnow_lock = portMUX_INITIALIZER_UNLOCKED;
+
 // Quita lo que romperia el JSON.
 static void clean(char *out, size_t size, const char *text)
 {
@@ -174,15 +183,62 @@ static void send_system(void)
     pinmon_send_line(out);
 }
 
+static void format_mac(char out[18], const uint8_t *mac)
+{
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static void send_espnow(void)
+{
+    portENTER_CRITICAL(&espnow_lock);
+    __typeof__(espnow) copy = espnow;
+    espnow.dirty = false;
+    portEXIT_CRITICAL(&espnow_lock);
+
+    char tx_peer[18], rx_peer[18], out[192];
+    format_mac(tx_peer, copy.tx_peer);
+    format_mac(rx_peer, copy.rx_peer);
+    snprintf(out, sizeof(out),
+             "{\"evt\":\"espnow\",\"tx\":%lu,\"fail\":%lu,\"rx\":%lu,\"tx_peer\":\"%s\",\"rx_peer\":\"%s\",\"rx_len\":%d}",
+             (unsigned long)copy.tx, (unsigned long)copy.fail, (unsigned long)copy.rx, tx_peer, rx_peer,
+             copy.rx_len);
+    pinmon_send_line(out);
+}
+
+void pinmon_espnow_sent(const uint8_t *mac, bool ok)
+{
+    portENTER_CRITICAL(&espnow_lock);
+    espnow.tx++;
+    if (!ok) espnow.fail++;
+    if (mac) memcpy(espnow.tx_peer, mac, 6);
+    espnow.dirty = true;
+    portEXIT_CRITICAL(&espnow_lock);
+}
+
+void pinmon_espnow_received(const uint8_t *mac, int len)
+{
+    portENTER_CRITICAL(&espnow_lock);
+    espnow.rx++;
+    espnow.rx_len = len;
+    if (mac) memcpy(espnow.rx_peer, mac, 6);
+    espnow.dirty = true;
+    portEXIT_CRITICAL(&espnow_lock);
+}
+
 void pinmon_observer_poll(void)
 {
-    static int64_t last_pwm, last_sys;
+    static int64_t last_pwm, last_sys, last_espnow;
     int64_t now = esp_timer_get_time();
     bool pwm_due = now - last_pwm >= PWM_PERIOD_US;
     if (pwm_due) last_pwm = now;
 
     for (int p = 0; p < GPIO_NUM_MAX; p++) {
         if (watches[p].watched && !watches[p].analog) poll_pin(p, pwm_due);
+    }
+    // Como mucho diez resumenes por segundo, aunque lleguen miles de mensajes.
+    if (espnow.dirty && now - last_espnow >= 100 * 1000) {
+        last_espnow = now;
+        send_espnow();
     }
     if (now - last_sys >= SYS_PERIOD_US) {
         last_sys = now;
@@ -192,6 +248,7 @@ void pinmon_observer_poll(void)
 
 void pinmon_observer_state(void)
 {
+    if (espnow.tx || espnow.rx) send_espnow();
     for (int p = 0; p < GPIO_NUM_MAX; p++) {
         if (!watches[p].watched) continue;
         send_watch(p);

@@ -1,0 +1,7 @@
+{
+  "name": "pinmon",
+  "version": "1.0.0",
+  "description": "Observa los pines y el avance de tu programa desde la app Monitor de pines",
+  "frameworks": "arduino",
+  "platforms": "espressif8266"
+}

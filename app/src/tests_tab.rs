@@ -34,7 +34,7 @@ fn new_step(kind: usize, pin: u8) -> Step {
         2 => Step::Pwm { pin, freq: 1000, duty: 50.0 },
         3 => Step::Wait { ms: 500 },
         4 => Step::ExpectLevel { pin, high: true },
-        _ => Step::ExpectVoltage { pin, min: 0.0, max: 3.3 },
+        _ => Step::ExpectVoltage { pin, min: 0.0, max: board::current().vmax() },
     }
 }
 
@@ -97,9 +97,9 @@ fn step_fields(ui: &mut egui::Ui, step: &mut Step) {
         Step::ExpectVoltage { pin, min, max } => {
             pin_picker(ui, pin);
             ui.label("entre");
-            ui.add(egui::DragValue::new(min).range(0.0..=3.3).speed(0.01).suffix(" V"));
+            ui.add(egui::DragValue::new(min).range(0.0..=board::current().vmax()).speed(0.01).suffix(" V"));
             ui.label("y");
-            ui.add(egui::DragValue::new(max).range(0.0..=3.3).speed(0.01).suffix(" V"));
+            ui.add(egui::DragValue::new(max).range(0.0..=board::current().vmax()).speed(0.01).suffix(" V"));
         }
     }
 }

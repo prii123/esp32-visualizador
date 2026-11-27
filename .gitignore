@@ -9,3 +9,5 @@ exports/
 ejemplos/*/.pio/
 ejemplos/*/sdkconfig.esp32dev
 *.exe
+librerias_zip/
+graphify-out/

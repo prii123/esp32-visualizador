@@ -1,0 +1,29 @@
+pinmon para ESP32 (PlatformIO, framework ESP-IDF)
+
+1. Extrae este ZIP en la carpeta raiz de tu proyecto (donde esta platformio.ini).
+   La libreria queda en components/pinmon.
+2. Si tu src/CMakeLists.txt declara REQUIRES, agrega pinmon.
+3. En tu codigo:
+
+     #include "pinmon.h"
+
+     ESP_ERROR_CHECK(pinmon_start_observer());  // una vez
+     pinmon_watch(23, "bomba");                 // pin a observar
+     pinmon_step("leyendo");                    // por donde va el programa
+     pinmon_report_mv(34, mv);                  // voltaje que tu hayas leido
+
+4. Para ver las tareas, copia a tu sdkconfig.defaults las lineas de
+   pinmon-ejemplo/sdkconfig.defaults y regenera el sdkconfig.
+5. Carga, cierra el monitor serie, abre la app, elige ESP32 DevKit V1 y conecta.
+
+Usa UART0 (el puerto USB). Si al compilar no aparece, borra .pio/build.
+Ejemplo completo: pinmon-ejemplo/main.c
+
+ESP-NOW (indicadores TX/RX): avisa desde tus propios callbacks.
+
+  static void al_enviar(const uint8_t *mac, esp_now_send_status_t estado) {
+      pinmon_espnow_sent(mac, estado == ESP_NOW_SEND_SUCCESS);
+  }
+  static void al_recibir(const esp_now_recv_info_t *info, const uint8_t *datos, int len) {
+      pinmon_espnow_received(info->src_addr, len);
+  }

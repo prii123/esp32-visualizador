@@ -40,6 +40,14 @@ pub enum Event {
         #[serde(default)]
         t: i64,
     },
+    Espnow {
+        tx: u32,
+        fail: u32,
+        rx: u32,
+        tx_peer: String,
+        rx_peer: String,
+        rx_len: u32,
+    },
     Capture {
         pin: u8,
         /// Ticks por segundo del reloj de captura.
@@ -61,8 +69,8 @@ pub struct Link {
     pub rx: Receiver<Incoming>,
 }
 
-pub fn connect(port_name: &str, ctx: egui::Context) -> serialport::Result<Link> {
-    let mut port = serialport::new(port_name, 115_200)
+pub fn connect(port_name: &str, baud: u32, ctx: egui::Context) -> serialport::Result<Link> {
+    let mut port = serialport::new(port_name, baud)
         .timeout(Duration::from_millis(20))
         .open()?;
     // Evita dejar la DevKit en reset o en modo de carga.

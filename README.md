@@ -1,4 +1,4 @@
-# Monitor de pines ESP32 / ESP8266
+# Monitor de pines ESP32 / ESP8266 / ATmega328P
 
 - `firmware/`: PlatformIO + ESP-IDF. La libreria reutilizable es `components/pinmon`.
 - `app/`: escritorio en Rust (egui) con registro en SQLite.
@@ -23,6 +23,37 @@ cd firmware-esp8266
 
 La app detecta la placa al conectar. Diferencias: una sola entrada analogica (A0), PWM por
 software hasta 10 kHz, captura de flancos menos precisa y sin modo observador por ahora.
+
+## Arduino Nano y ATmega328P
+
+Sketch: `arduino/pinmon_avr/pinmon_avr.ino` (Arduino IDE, sin librerias).
+
+**Nano:** placa "Arduino Nano" y Subir. En clones antiguos: Procesador > ATmega328P (Old Bootloader).
+
+**Chip suelto sin cristal (8 MHz internos):**
+
+1. Placa "Arduino Pro or Pro Mini", procesador "ATmega328P (3.3V, 8 MHz)". Solo define el reloj
+   del codigo; se puede alimentar a 5 V.
+2. Programalo por ISP: Programador "Arduino as ISP" y Programa > Subir usando programador.
+3. En la app elige "ATmega328P (chip)" **antes** de conectar (usa 38400 baudios).
+
+No hace falta cambiar fusibles si vienen de fabrica. Un chip sacado de un Arduino espera un cristal
+y sin el no arranca ni se deja programar.
+
+La app asume 5 V de alimentacion. PWM ajustable solo en D9 y D10. Sin modo observador. No conectes
+sus salidas directamente a una placa de 3.3 V.
+
+## Librerias para tus proyectos
+
+En la app, pestana **Libreria**: guarda el ZIP de la placa elegida (ESP32 con ESP-IDF o ESP8266
+con Arduino). Tambien estan en `librerias/zip/`. Tras cambiar una libreria ejecuta
+`generar-librerias.ps1` (lo hace tambien `generar-exe.bat`).
+
+### ESP-NOW
+
+En modo observador, el dibujo de las ESP muestra indicadores TX (naranja; rojo si falla) y RX
+(verde). Tu programa los alimenta con `pinmon_espnow_sent` y `pinmon_espnow_received` desde sus
+propios callbacks.
 
 ## App (requiere Rust)
 
