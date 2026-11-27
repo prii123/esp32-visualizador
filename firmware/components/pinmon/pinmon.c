@@ -1,4 +1,5 @@
 #include "pinmon.h"
+#include "pinmon_internal.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -57,7 +58,7 @@ static bool pin_allowed(int pin)
     return true;
 }
 
-static void send_line(const char *line)
+void pinmon_send_line(const char *line)
 {
     uart_write_bytes(PORT, line, strlen(line));
     uart_write_bytes(PORT, "\n", 1);
@@ -65,14 +66,14 @@ static void send_line(const char *line)
 
 static void send_hello(void)
 {
-    send_line("{\"evt\":\"hello\",\"fw\":\"pinmon\",\"ver\":2}");
+    pinmon_send_line("{\"evt\":\"hello\",\"fw\":\"pinmon\",\"ver\":3}");
 }
 
 static void send_error(const char *msg)
 {
     char out[96];
     snprintf(out, sizeof(out), "{\"evt\":\"error\",\"msg\":\"%s\"}", msg);
-    send_line(out);
+    pinmon_send_line(out);
 }
 
 static int pwm_slot(int pin)
@@ -97,7 +98,7 @@ static void send_pin(int pin)
     snprintf(out, sizeof(out), "{\"evt\":\"pin\",\"pin\":%d,\"mode\":\"%s\",\"value\":%d%s,\"t\":%lld}",
              pin, MODE_NAMES[modes[pin]], levels[pin], extra,
              (long long)(esp_timer_get_time() / 1000));
-    send_line(out);
+    pinmon_send_line(out);
 }
 
 // Promedia varias muestras. Devuelve false si la lectura falla.
@@ -279,6 +280,13 @@ static void handle_command(const cJSON *root)
         gpio_set_level(pin, value->valueint != 0);
         levels[pin] = gpio_get_level(pin);
         send_pin(pin);
+    } else if (strcmp(cmd, "capture") == 0) {
+        // En ADC o apagado la captura cambiaria la configuracion del pin.
+        if (modes[pin] == M_OFF || modes[pin] == M_ADC) {
+            send_error("pon el pin en entrada, salida o pwm para capturar");
+            return;
+        }
+        pinmon_capture(pin);
     } else if (strcmp(cmd, "pwm") == 0) {
         const cJSON *freq = cJSON_GetObjectItem(root, "freq");
         const cJSON *duty = cJSON_GetObjectItem(root, "duty");

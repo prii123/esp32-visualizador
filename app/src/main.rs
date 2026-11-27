@@ -1,7 +1,9 @@
 mod board;
+mod capture;
 mod db;
 mod history;
 mod link;
+mod scope;
 mod timeline;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -11,7 +13,9 @@ use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
 
 use board::Slot;
+use capture::Capture;
 use link::{Event, Incoming, Link};
+use scope::Scope;
 use timeline::Timeline;
 
 const MODES: [(&str, &str); 7] = [
@@ -24,7 +28,14 @@ const MODES: [(&str, &str); 7] = [
     ("pwm", "PWM"),
 ];
 
-const FIRMWARE_VERSION: u32 = 2;
+const FIRMWARE_VERSION: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Board,
+    Timeline,
+    Scope,
+}
 
 struct PinState {
     mode: String,
@@ -50,8 +61,9 @@ struct App {
     pwm_duty: f32,
     last_pwm_send: Instant,
     console: VecDeque<String>,
-    show_timeline: bool,
+    tab: Tab,
     timeline: Timeline,
+    scope: Scope,
 }
 
 fn list_ports() -> Vec<String> {
@@ -78,8 +90,9 @@ impl App {
             pwm_duty: 0.0,
             last_pwm_send: Instant::now(),
             console: VecDeque::new(),
-            show_timeline: false,
+            tab: Tab::Board,
             timeline: Timeline::default(),
+            scope: Scope::default(),
         }
     }
 
@@ -109,7 +122,9 @@ impl App {
         if let Err(e) = self.db.log(self.session, direction, line) {
             self.print(format!("Error de SQLite: {e}"));
         }
-        self.print(format!("{direction}  {line}"));
+        let short: String = line.chars().take(160).collect();
+        let more = if short.len() < line.len() { " ..." } else { "" };
+        self.print(format!("{direction}  {short}{more}"));
     }
 
     fn send(&mut self, cmd: serde_json::Value) {
@@ -140,6 +155,7 @@ impl App {
 
     fn disconnect(&mut self) {
         self.timeline.live.stop();
+        self.scope.reset_connection();
         self.link = None;
         self.ready = false;
         self.pins.clear();
@@ -184,6 +200,9 @@ impl App {
                                 self.sync_pwm(pin);
                             }
                         }
+                        Ok(Event::Capture { pin, res, levels, edges }) => {
+                            self.scope.receive(Capture::new(pin, res, &levels, &edges));
+                        }
                         Ok(Event::Error { msg }) => self.print(format!("La ESP32 dice: {msg}")),
                         Err(_) => {}
                     }
@@ -198,6 +217,19 @@ impl App {
         if self.link.is_some() && !self.ready && self.last_hello.elapsed() > Duration::from_secs(1) {
             self.last_hello = Instant::now();
             self.send(json!({"cmd": "hello"}));
+        }
+    }
+
+    fn scope_tab(&mut self, ui: &mut egui::Ui) {
+        let state = self.selected.and_then(|p| self.pins.get(&p));
+        let can_capture = self.ready && state.is_some_and(|s| s.mode != "off" && s.mode != "adc");
+        let configured = state.filter(|s| s.mode == "pwm").map(|s| (s.freq, s.duty));
+        let selected = self.selected;
+        let request = egui::ScrollArea::vertical()
+            .show(ui, |ui| self.scope.ui(ui, selected, can_capture, configured))
+            .inner;
+        if let (true, Some(pin)) = (request, selected) {
+            self.send(json!({"cmd": "capture", "pin": pin}));
         }
     }
 
@@ -387,13 +419,21 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.show_timeline, false, "Placa");
-                ui.selectable_value(&mut self.show_timeline, true, "Linea de tiempo");
+                ui.selectable_value(&mut self.tab, Tab::Board, "Placa");
+                ui.selectable_value(&mut self.tab, Tab::Timeline, "Linea de tiempo");
+                ui.selectable_value(&mut self.tab, Tab::Scope, "Onda");
             });
             ui.separator();
-            if self.show_timeline {
-                self.timeline.ui(ui, &self.db, self.session);
-                return;
+            match self.tab {
+                Tab::Board => {}
+                Tab::Timeline => {
+                    self.timeline.ui(ui, &self.db, self.session);
+                    return;
+                }
+                Tab::Scope => {
+                    self.scope_tab(ui);
+                    return;
+                }
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("ESP32 DevKit V1");

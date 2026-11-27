@@ -27,6 +27,13 @@ pub enum Event {
         #[serde(default)]
         t: i64,
     },
+    Capture {
+        pin: u8,
+        /// Ticks por segundo del reloj de captura.
+        res: u32,
+        levels: String,
+        edges: Vec<u32>,
+    },
     Error { msg: String },
 }
 
@@ -85,7 +92,7 @@ pub fn connect(port_name: &str, ctx: egui::Context) -> serialport::Result<Link> 
                 }
             }
             // Basura sin salto de linea (p. ej. otra velocidad): se descarta.
-            if pending.len() > 4096 {
+            if pending.len() > 8192 {
                 pending.clear();
             }
         };

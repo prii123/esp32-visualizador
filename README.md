@@ -25,4 +25,4 @@ La base de datos `esp32-monitor.db` se crea en la carpeta desde la que se ejecut
 
 Version 3: digital, ADC, PWM (hasta 4 pines), deteccion de puertos y linea de tiempo (en vivo,
 sesiones guardadas y CSV en `exports/`),
-tarjetas de valores actuales y vista de PWM. Pendiente: secuencias de prueba y modo de observacion para proyectos propios.
+tarjetas de valores actuales, vista de PWM y pestana Onda (mide flancos reales con zoom y cursores). Pendiente: secuencias de prueba y modo de observacion para proyectos propios.
