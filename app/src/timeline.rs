@@ -1,8 +1,9 @@
 //! Pestana "Linea de tiempo": grafica en vivo, sesiones guardadas y CSV.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
-use eframe::egui::{self, Color32};
+use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoints, PlotUi};
 
 use crate::db::{Db, SessionInfo};
@@ -56,6 +57,79 @@ fn draw(plot_ui: &mut PlotUi, history: &History, pin: u8, kind: Kind, end: f64, 
     }
 }
 
+/// Tres periodos de la onda calculada con la frecuencia y el ciclo configurados.
+fn waveform(ui: &mut egui::Ui, duty_percent: f64, color: Color32) {
+    const PERIODS: usize = 3;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(130.0, 34.0), egui::Sense::hover());
+    let (high, low) = (rect.top() + 3.0, rect.bottom() - 3.0);
+    let period = rect.width() / PERIODS as f32;
+    let duty = (duty_percent / 100.0).clamp(0.0, 1.0) as f32;
+
+    let mut points = Vec::new();
+    for i in 0..PERIODS {
+        let start = rect.left() + i as f32 * period;
+        let fall = start + duty * period;
+        if duty > 0.0 {
+            points.push(egui::pos2(start, high));
+            points.push(egui::pos2(fall, high));
+        }
+        if duty < 1.0 {
+            points.push(egui::pos2(fall, low));
+            points.push(egui::pos2(start + period, low));
+        }
+    }
+    ui.painter()
+        .add(egui::Shape::line(points, egui::Stroke::new(2.0_f32, color)));
+}
+
+fn duration_text(ms: f64) -> String {
+    if ms < 1.0 {
+        format!("{:.1} us", ms * 1000.0)
+    } else {
+        format!("{ms:.2} ms")
+    }
+}
+
+/// Estado actual de un pin; la casilla lo muestra u oculta en las graficas.
+fn card(ui: &mut egui::Ui, history: &History, pin: u8, end: f64, hidden: &mut BTreeSet<u8>) {
+    let Some(stats) = history.stats(pin, end) else { return };
+    ui.group(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(130.0);
+            let mut visible = !hidden.contains(&pin);
+            let title = RichText::new(format!("GPIO {pin}")).color(color(pin)).strong();
+            if ui.checkbox(&mut visible, title).changed() {
+                if visible {
+                    hidden.remove(&pin);
+                } else {
+                    hidden.insert(pin);
+                }
+            }
+            let (value, detail) = match stats.current {
+                Some((Kind::Digital, v)) => (
+                    if v > 0.5 { "HIGH" } else { "LOW" }.to_string(),
+                    format!("{} cambios", stats.changes),
+                ),
+                Some((Kind::Analog, v)) => (
+                    format!("{v:.2} V"),
+                    format!("{:.2} a {:.2} V", stats.min, stats.max),
+                ),
+                Some((Kind::Pwm, v)) => (format!("{v:.1} %"), format!("PWM a {} Hz", stats.freq)),
+                None => ("--".to_string(), "sin registrar".to_string()),
+            };
+            ui.label(RichText::new(value).size(26.0));
+            ui.label(detail);
+            if let Some((Kind::Pwm, duty)) = stats.current {
+                waveform(ui, duty, color(pin));
+                let period = 1000.0 / f64::from(stats.freq.max(1));
+                ui.label(format!("alto {}", duration_text(period * duty / 100.0)));
+                ui.label(format!("periodo {}", duration_text(period)));
+            }
+            ui.label(format!("estable hace {:.1} s", stats.since));
+        });
+    });
+}
+
 impl Timeline {
     pub fn start_session(&mut self) {
         self.live = History::default();
@@ -75,22 +149,18 @@ impl Timeline {
             _ => history.now(),
         };
         if history.pins.is_empty() {
-            ui.label("Sin datos todavia: conecta la placa y activa un pin en entrada, salida o ADC.");
+            ui.label("Sin datos todavia: conecta la placa y activa un pin.");
             return;
         }
 
+        // Cuadros seguidos para que la grafica avance sin saltos.
+        if follow && history.is_running() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+
         ui.horizontal_wrapped(|ui| {
-            ui.label("Pines:");
             for &pin in history.pins.keys() {
-                let mut visible = !self.hidden.contains(&pin);
-                let text = egui::RichText::new(format!("GPIO {pin}")).color(color(pin));
-                if ui.checkbox(&mut visible, text).changed() {
-                    if visible {
-                        self.hidden.remove(&pin);
-                    } else {
-                        self.hidden.insert(pin);
-                    }
-                }
+                card(ui, history, pin, end, &mut self.hidden);
             }
         });
 
@@ -104,10 +174,12 @@ impl Timeline {
         };
         let digital = visible(Kind::Digital);
         let analog = visible(Kind::Analog);
+        let pwm = visible(Kind::Pwm);
 
         // Cada sesion tiene su propio zoom guardado.
         let key = self.loaded.as_ref().map_or(0, |(id, _)| *id);
-        let height = ((ui.available_height() - 50.0) / 2.0).max(120.0);
+        let plots = if pwm.is_empty() { 2.0 } else { 3.0 };
+        let height = ((ui.available_height() - 25.0 * plots) / plots).max(110.0);
         let x_range = follow.then(|| ((end - self.window).max(0.0), end.max(self.window)));
         let plot = |name: &str| {
             Plot::new((name.to_string(), key))
@@ -132,6 +204,18 @@ impl Timeline {
                 draw(plot_ui, history, pin, Kind::Digital, end, row as f64 * ROW);
             }
         });
+
+        if !pwm.is_empty() {
+            ui.label("PWM: ciclo de trabajo (%)");
+            plot("pwm").show(ui, |plot_ui| {
+                if let Some((from, to)) = x_range {
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max([from, -3.0], [to, 105.0]));
+                }
+                for &pin in &pwm {
+                    draw(plot_ui, history, pin, Kind::Pwm, end, 0.0);
+                }
+            });
+        }
 
         ui.label("Analogico (voltios)");
         plot("analogico").show(ui, |plot_ui| {

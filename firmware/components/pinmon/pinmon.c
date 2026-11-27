@@ -20,7 +20,7 @@
 #define PORT UART_NUM_0
 #define LINE_MAX_LEN 128
 
-#define ADC_PERIOD_US (200 * 1000)
+#define ADC_PERIOD_US (50 * 1000)
 #define ADC_SAMPLES 16
 #define ADC_MIN_CHANGE_MV 20
 

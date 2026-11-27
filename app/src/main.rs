@@ -175,7 +175,7 @@ impl App {
                             self.send(json!({"cmd": "state"}));
                         }
                         Ok(Event::Pin { pin, mode, value, mv, freq, duty, t }) => {
-                            self.timeline.live.push(t, pin, &mode, value, mv);
+                            self.timeline.live.push(t, pin, &mode, value, mv, freq, duty);
                             // Al entrar en PWM (o al reconectar) se sincronizan los deslizadores.
                             let new_pwm = mode == "pwm"
                                 && self.pins.get(&pin).map_or(true, |s| s.mode != "pwm");

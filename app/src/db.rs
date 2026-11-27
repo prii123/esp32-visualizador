@@ -68,8 +68,8 @@ impl Db {
         )?;
         let mut history = History::default();
         for raw in query.query_map(params![session], |r| r.get::<_, String>(0))? {
-            if let Ok(Event::Pin { pin, mode, value, mv, t, .. }) = serde_json::from_str(&raw?) {
-                history.push(t, pin, &mode, value, mv);
+            if let Ok(Event::Pin { pin, mode, value, mv, freq, duty, t }) = serde_json::from_str(&raw?) {
+                history.push(t, pin, &mode, value, mv, freq, duty);
             }
         }
         // En una sesion antigua el tiempo no sigue corriendo.
