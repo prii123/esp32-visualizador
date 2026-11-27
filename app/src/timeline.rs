@@ -52,7 +52,7 @@ fn draw(plot_ui: &mut PlotUi, history: &History, pin: u8, kind: Kind, end: f64, 
             Line::new(PlotPoints::from(points))
                 .color(color(pin))
                 .width(2.0_f32)
-                .name(format!("GPIO {pin}")),
+                .name(crate::board::label(pin)),
         );
     }
 }
@@ -97,7 +97,7 @@ fn card(ui: &mut egui::Ui, history: &History, pin: u8, end: f64, hidden: &mut BT
         ui.vertical(|ui| {
             ui.set_width(130.0);
             let mut visible = !hidden.contains(&pin);
-            let title = RichText::new(format!("GPIO {pin}")).color(color(pin)).strong();
+            let title = RichText::new(crate::board::label(pin)).color(color(pin)).strong();
             if ui.checkbox(&mut visible, title).changed() {
                 if visible {
                     hidden.remove(&pin);

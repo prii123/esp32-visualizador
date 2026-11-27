@@ -19,6 +19,9 @@ pub enum Event {
         /// "test" u "observer".
         #[serde(default)]
         mode: String,
+        /// "esp8266"; vacio en la ESP32.
+        #[serde(default)]
+        board: String,
     },
     Watch { pin: u8, name: String },
     Step { name: String, us: u64 },

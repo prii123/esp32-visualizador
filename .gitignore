@@ -8,3 +8,4 @@ exports/
 .vscode/
 ejemplos/*/.pio/
 ejemplos/*/sdkconfig.esp32dev
+*.exe

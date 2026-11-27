@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::board::label;
 use crate::PinState;
 
 /// Plazo para que la placa confirme un comando.
@@ -53,26 +54,26 @@ fn check(step: &Step, pins: &BTreeMap<u8, PinState>) -> Result<String, String> {
         Step::ExpectLevel { pin, high } => match pins.get(&pin) {
             Some(s) if s.mode == "output" || s.mode.starts_with("input") => {
                 let seen = s.value == 1;
-                let text = format!("GPIO {pin} en {}", level_name(seen));
+                let text = format!("{} en {}", label(pin), level_name(seen));
                 if seen == high {
                     Ok(text)
                 } else {
                     Err(format!("{text}, se esperaba {}", level_name(high)))
                 }
             }
-            _ => Err(format!("GPIO {pin} no esta en entrada ni en salida")),
+            _ => Err(format!("{} no esta en entrada ni en salida", label(pin))),
         },
         Step::ExpectVoltage { pin, min, max } => match pins.get(&pin) {
             Some(s) if s.mode == "adc" => {
                 let volts = s.mv as f32 / 1000.0;
-                let text = format!("GPIO {pin} marca {volts:.2} V");
+                let text = format!("{} marca {volts:.2} V", label(pin));
                 if (min..=max).contains(&volts) {
                     Ok(text)
                 } else {
                     Err(format!("{text}, fuera de {min:.2} a {max:.2} V"))
                 }
             }
-            _ => Err(format!("GPIO {pin} no esta en modo analogico")),
+            _ => Err(format!("{} no esta en modo analogico", label(pin))),
         },
         _ => Ok(String::new()),
     }

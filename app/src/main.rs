@@ -1,3 +1,6 @@
+// El ejecutable final no abre una ventana de consola.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod board;
 mod capture;
 mod db;
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
 
-use board::Slot;
+use board::{Board, Slot};
 use capture::Capture;
 use link::{Event, Incoming, Link};
 use program::{Program, System};
@@ -173,6 +176,13 @@ impl App {
         }
     }
 
+    fn set_board(&mut self, new: Board) {
+        if new != board::current() {
+            board::set_current(new);
+            self.selected = None;
+        }
+    }
+
     fn forget_program(&mut self) {
         self.observer = false;
         self.names.clear();
@@ -210,8 +220,9 @@ impl App {
                     self.record("rx", &line);
                     // Lo que no es del protocolo (logs de arranque) solo se muestra.
                     match serde_json::from_str::<Event>(&line) {
-                        Ok(Event::Hello { ver, mode }) => {
+                        Ok(Event::Hello { ver, mode, board }) => {
                             self.forget_program();
+                            self.set_board(Board::from_id(&board));
                             self.observer = mode == "observer";
                             if ver < FIRMWARE_VERSION {
                                 self.print("Firmware antiguo: vuelve a cargarlo en la placa.".into());
@@ -245,7 +256,7 @@ impl App {
                         }
                         Ok(Event::Error { msg }) => {
                             self.tests.on_error(&msg);
-                            self.print(format!("La ESP32 dice: {msg}"));
+                            self.print(format!("La placa dice: {msg}"));
                         }
                         Err(_) => {}
                     }
@@ -265,7 +276,8 @@ impl App {
 
     fn scope_tab(&mut self, ui: &mut egui::Ui) {
         let state = self.selected.and_then(|p| self.pins.get(&p));
-        let can_capture = self.ready && !self.tests.is_running() && state.is_some_and(|s| s.mode != "off" && s.mode != "adc");
+        let can_capture = self.ready && !self.tests.is_running() && state.is_some_and(|s| s.mode != "off" && s.mode != "adc")
+            && self.selected.is_some_and(|p| board::current().can_capture(p));
         let configured = state.filter(|s| s.mode == "pwm").map(|s| (s.freq, s.duty));
         let selected = self.selected;
         let request = egui::ScrollArea::vertical()
@@ -283,14 +295,16 @@ impl App {
                 ui.add_enabled(false, egui::Button::new(name).min_size(size));
             }
             Slot::Gpio(pin) => {
+                let board = board::current();
+                let name = board.label(pin);
                 let (text, fill) = match self.pins.get(&pin) {
-                    _ if board::is_reserved(pin) => (format!("GPIO {pin}  USB"), None),
+                    _ if board.is_reserved(pin) => (format!("{name}  USB"), None),
                     Some(s) if s.mode == "adc" => (
-                        format!("GPIO {pin}  ADC  {:.2} V", s.mv as f32 / 1000.0),
+                        format!("{name}  ADC  {:.2} V", s.mv as f32 / 1000.0),
                         Some(Color32::from_rgb(40, 90, 160)),
                     ),
                     Some(s) if s.mode == "pwm" => (
-                        format!("GPIO {pin}  PWM  {:.1}%", s.duty),
+                        format!("{name}  PWM  {:.1}%", s.duty),
                         Some(Color32::from_rgb(150, 90, 30)),
                     ),
                     Some(s) if s.mode != "off" => {
@@ -300,15 +314,15 @@ impl App {
                         } else {
                             ("LOW", Color32::from_rgb(70, 70, 90))
                         };
-                        (format!("GPIO {pin}  {dir}  {level}"), Some(color))
+                        (format!("{name}  {dir}  {level}"), Some(color))
                     }
-                    _ => (format!("GPIO {pin}"), None),
+                    _ => (name.clone(), None),
                 };
                 // En modo observador se antepone el nombre que le diste.
                 let text = match self.names.get(&pin) {
                     Some(name) => {
                         let short: String = name.chars().take(8).collect();
-                        text.replacen(&format!("GPIO {pin}"), &format!("{pin} {short}"), 1)
+                        text.replacen(&board.label(pin), &format!("{pin} {short}"), 1)
                     }
                     None => text,
                 };
@@ -319,7 +333,7 @@ impl App {
                     button = button.fill(color);
                 }
                 let hint = self.names.get(&pin).cloned();
-                let mut response = ui.add_enabled(!board::is_reserved(pin), button);
+                let mut response = ui.add_enabled(!board.is_reserved(pin), button);
                 if let Some(name) = hint {
                     response = response.on_hover_text(name);
                 }
@@ -336,7 +350,8 @@ impl App {
             ui.label("Elige un pin de la placa.");
             return;
         };
-        ui.heading(format!("GPIO {pin}"));
+        let board = board::current();
+        ui.heading(board.label(pin));
         if self.observer {
             match self.names.get(&pin) {
                 Some(name) => {
@@ -355,22 +370,15 @@ impl App {
             ui.label("Modo observador: la app no cambia nada.");
             return;
         }
-        if board::is_strapping(pin) {
-            ui.colored_label(Color32::YELLOW, "Afecta el arranque: cuidado con lo que conectes.");
-        }
-        if board::is_input_only(pin) {
-            ui.label("Solo entrada, sin pull interno.");
+        if let Some(warning) = board.warning(pin) {
+            ui.colored_label(Color32::YELLOW, warning);
         }
 
         let current = self.pins.get(&pin).map_or("off", |s| s.mode.as_str()).to_string();
         ui.add_enabled_ui(self.ready && !self.tests.is_running(), |ui| {
             ui.label("Modo");
             for (mode, label) in MODES {
-                let valid = match mode {
-                    "off" | "input" => true,
-                    "adc" => board::has_adc(pin),
-                    _ => !board::is_input_only(pin),
-                };
+                let valid = board.supports(pin, mode);
                 let radio = egui::RadioButton::new(current == mode, label);
                 if ui.add_enabled(valid, radio).clicked() {
                     self.send(json!({"cmd": "mode", "pin": pin, "mode": mode}));
@@ -402,7 +410,7 @@ impl App {
         let volts = state.mv as f32 / 1000.0;
         ui.label(RichText::new(format!("{volts:.2} V")).size(32.0));
         ui.add(egui::ProgressBar::new(volts / 3.3));
-        ui.label(format!("Lectura cruda: {} de 4095", state.value));
+        ui.label(format!("Lectura cruda: {} de {}", state.value, board::current().adc_max()));
         ui.label("Aproximado: pierde precision cerca de 0 V y de 3.3 V.");
         ui.colored_label(Color32::YELLOW, "Nunca mas de 3.3 V en el pin.");
     }
@@ -410,7 +418,7 @@ impl App {
     fn pwm_controls(&mut self, ui: &mut egui::Ui, pin: u8) {
         ui.label("Frecuencia");
         let freq = ui.add(
-            egui::Slider::new(&mut self.pwm_freq, 1..=40_000)
+            egui::Slider::new(&mut self.pwm_freq, 1..=board::current().pwm_max_hz())
                 .logarithmic(true)
                 .suffix(" Hz"),
         );
@@ -460,6 +468,19 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.port, name.clone(), name);
                             }
                         });
+                });
+                ui.add_enabled_ui(self.link.is_none(), |ui| {
+                    // La placa se detecta al conectar; aqui solo se previsualiza.
+                    let mut chosen = board::current();
+                    egui::ComboBox::from_id_salt("placa")
+                        .selected_text(chosen.name())
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for b in Board::ALL {
+                                ui.selectable_value(&mut chosen, b, b.name());
+                            }
+                        });
+                    self.set_board(chosen);
                 });
                 if self.link.is_some() {
                     if ui.button("Desconectar").clicked() {
@@ -527,9 +548,10 @@ impl eframe::App for App {
                 }
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("ESP32 DevKit V1");
+                ui.heading(board::current().name());
                 egui::Grid::new("board").spacing([40.0, 4.0]).show(ui, |ui| {
-                    for (left, right) in board::LEFT.into_iter().zip(board::RIGHT) {
+                    let (left, right) = board::current().layout();
+                    for (left, right) in left.into_iter().zip(right) {
                         self.pin_button(ui, left);
                         self.pin_button(ui, right);
                         ui.end_row();
@@ -548,7 +570,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Monitor ESP32",
+        "Monitor ESP32 / ESP8266",
         options,
         Box::new(|_cc| Ok(Box::new(App::new(db)))),
     )

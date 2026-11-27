@@ -110,7 +110,7 @@ impl Scope {
 
         let mut request = false;
         ui.horizontal(|ui| {
-            ui.heading(format!("GPIO {pin}"));
+            ui.heading(crate::board::label(pin));
             let free = can_capture && self.pending.is_none();
             request = ui.add_enabled(free, egui::Button::new("Capturar")).clicked();
             ui.add_enabled(can_capture, egui::Checkbox::new(&mut self.repeat, "Repetir cada segundo"));

@@ -6,7 +6,7 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
 
-use crate::board::{self, Slot};
+use crate::board;
 use crate::db::Db;
 use crate::sequence::{Runner, Step};
 use crate::PinState;
@@ -38,36 +38,29 @@ fn new_step(kind: usize, pin: u8) -> Step {
     }
 }
 
-/// Cable entre GPIO 23 (salida) y GPIO 22 (entrada).
-fn example() -> Vec<Step> {
-    vec![
-        Step::Mode { pin: 22, mode: "input_pulldown".into() },
-        Step::Mode { pin: 23, mode: "output".into() },
-        Step::Write { pin: 23, high: true },
+/// Prueba de un cable entre una salida y una entrada de la placa actual.
+fn example() -> (String, Vec<Step>) {
+    let (out, input, input_mode) = board::current().example();
+    let steps = vec![
+        Step::Mode { pin: input, mode: input_mode.into() },
+        Step::Mode { pin: out, mode: "output".into() },
+        Step::Write { pin: out, high: true },
         Step::Wait { ms: 500 },
-        Step::ExpectLevel { pin: 22, high: true },
-        Step::Write { pin: 23, high: false },
+        Step::ExpectLevel { pin: input, high: true },
+        Step::Write { pin: out, high: false },
         Step::Wait { ms: 500 },
-        Step::ExpectLevel { pin: 22, high: false },
-    ]
+        Step::ExpectLevel { pin: input, high: false },
+    ];
+    (format!("Cable {} - {}", board::label(out), board::label(input)), steps)
 }
 
 fn pin_picker(ui: &mut egui::Ui, pin: &mut u8) {
     egui::ComboBox::from_id_salt("pin")
-        .selected_text(format!("GPIO {pin}"))
-        .width(80.0)
+        .selected_text(board::label(*pin))
+        .width(90.0)
         .show_ui(ui, |ui| {
-            let mut pins: Vec<u8> = board::LEFT
-                .iter()
-                .chain(&board::RIGHT)
-                .filter_map(|s| match s {
-                    Slot::Gpio(p) if !board::is_reserved(*p) => Some(*p),
-                    _ => None,
-                })
-                .collect();
-            pins.sort_unstable();
-            for p in pins {
-                ui.selectable_value(pin, p, format!("GPIO {p}"));
+            for p in board::current().usable_pins() {
+                ui.selectable_value(pin, p, board::label(p));
             }
         });
 }
@@ -95,7 +88,7 @@ fn step_fields(ui: &mut egui::Ui, step: &mut Step) {
         }
         Step::Pwm { pin, freq, duty } => {
             pin_picker(ui, pin);
-            ui.add(egui::DragValue::new(freq).range(1..=40_000).suffix(" Hz"));
+            ui.add(egui::DragValue::new(freq).range(1..=board::current().pwm_max_hz()).suffix(" Hz"));
             ui.add(egui::DragValue::new(duty).range(0.0..=100.0).speed(0.5).suffix(" %"));
         }
         Step::Wait { ms } => {
@@ -127,10 +120,11 @@ pub struct TestsTab {
 
 impl TestsTab {
     pub fn new(db: &Db) -> Self {
+        let (name, steps) = example();
         Self {
             id: None,
-            name: "Prueba de cable 23-22".into(),
-            steps: example(),
+            name,
+            steps,
             saved: db.sequences().unwrap_or_default(),
             runner: None,
             turn_off: true,
@@ -261,6 +255,11 @@ impl TestsTab {
                 self.clear_results();
                 (self.id, self.name, self.steps) = (None, "Nueva prueba".into(), Vec::new());
             }
+            if ui.button("Ejemplo").clicked() {
+                self.clear_results();
+                self.id = None;
+                (self.name, self.steps) = example();
+            }
             ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(180.0));
             if ui.add_enabled(!self.name.trim().is_empty(), egui::Button::new("Guardar")).clicked() {
                 match db.save_sequence(self.id, self.name.trim(), &self.steps) {
@@ -305,7 +304,7 @@ impl TestsTab {
                         .width(130.0)
                         .show_index(ui, &mut kind, KINDS.len(), |k| KINDS[k]);
                     if kind != kind_index(step) {
-                        *step = new_step(kind, 23);
+                        *step = new_step(kind, board::current().example().0);
                     }
                     step_fields(ui, step);
                     if ui.add_enabled(i > 0, egui::Button::new("Subir")).clicked() {
@@ -339,7 +338,7 @@ impl TestsTab {
             changed = true;
         }
         if ui.button("Agregar paso").clicked() {
-            self.steps.push(new_step(1, 23));
+            self.steps.push(new_step(1, board::current().example().0));
             changed = true;
         }
         if changed {
