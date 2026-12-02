@@ -107,4 +107,3 @@ lectura. Ejemplo completo en `ejemplos/observador`.
 
 `esp32-monitor.exe`, en la raiz, se abre con doble clic y guarda sus datos a su lado. Tras cambiar
 el codigo, cierra la app y vuelve a generarlo con doble clic en `generar-exe.bat`.
-"# esp32-visualizador" 

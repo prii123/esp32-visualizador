@@ -25,3 +25,13 @@ void pinmon_report_pwm(int pin, int freq, float duty);
 // ESP-NOW: llamalas desde TUS callbacks; solo cuentan, no envian nada ahi.
 void pinmon_espnow_sent(const uint8_t *mac, bool ok);
 void pinmon_espnow_received(const uint8_t *mac, int len);
+
+// ---- Control desde la app ----
+// Declara un mando entre min y max (enteros). min es su posicion segura.
+void pinmon_control(const char *name, int min, int max);
+// True solo mientras la app tiene el control activado y sigue respondiendo.
+bool pinmon_remote();
+// Valor pedido por la app; min si no hay control remoto.
+int pinmon_control_value(const char *name);
+// Un dato propio (rpm, temperatura...) para verlo en vivo.
+void pinmon_value(const char *name, float value);

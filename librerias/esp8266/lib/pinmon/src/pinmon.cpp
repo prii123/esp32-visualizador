@@ -20,6 +20,7 @@ struct Watch {
   int mv;
   int freq;
   float duty;
+  uint32_t sentAt;
 } watches[PINS];
 
 bool running = false;
@@ -64,6 +65,81 @@ void sendState(int p) {
   Serial.printf(",\"t\":%lu}\n", millis());
 }
 
+// ---- Control desde la PC ----
+constexpr int CONTROLS = 6;
+constexpr int VALUES = 6;
+// Sin senal de la app durante este tiempo se vuelve a la posicion segura.
+constexpr uint32_t REMOTE_TIMEOUT_MS = 500;
+
+struct Control {
+  char name[16];
+  int min, max, value;
+} controls[CONTROLS];
+int controlCount = 0;
+
+struct Value {
+  char name[16];
+  float value;
+  uint32_t sentAt;
+} values[VALUES];
+int valueCount = 0;
+
+bool remoteOn = false;
+uint32_t lastAlive = 0;
+
+void sendControl(const Control &c) {
+  Serial.printf("{\"evt\":\"control\",\"name\":\"%s\",\"min\":%d,\"max\":%d,\"value\":%d}\n", c.name, c.min,
+                c.max, c.value);
+}
+
+void sendRemote() { Serial.printf("{\"evt\":\"remote\",\"on\":%s}\n", remoteOn ? "true" : "false"); }
+
+// El valor minimo de cada control es su posicion segura.
+void resetControls() {
+  for (int i = 0; i < controlCount; i++) {
+    controls[i].value = controls[i].min;
+    sendControl(controls[i]);
+  }
+}
+
+void setRemote(bool on) {
+  remoteOn = on;
+  lastAlive = millis();
+  resetControls();
+  sendRemote();
+}
+
+bool alive() { return remoteOn && millis() - lastAlive < REMOTE_TIMEOUT_MS; }
+
+Control *findControl(const char *name) {
+  for (int i = 0; i < controlCount; i++) {
+    if (!strcmp(controls[i].name, name)) return &controls[i];
+  }
+  return nullptr;
+}
+
+// Donde empieza el valor de `key` en un JSON plano.
+const char *field(const char *line, const char *key) {
+  const char *found = strstr(line, key);
+  return found ? found + strlen(key) : nullptr;
+}
+
+void handleSet(const char *line) {
+  const char *start = field(line, "\"name\":\"");
+  const char *number = field(line, "\"value\":");
+  if (!start || !number) return;
+  char name[16];
+  size_t i = 0;
+  for (; start[i] && start[i] != '"' && i + 1 < sizeof(name); i++) name[i] = start[i];
+  name[i] = '\0';
+  Control *c = findControl(name);
+  if (!c || !alive()) return;
+  // El limite lo pone tu programa: la app no puede saltarselo.
+  c->value = constrain(atoi(number), c->min, c->max);
+  lastAlive = millis();
+  sendControl(*c);
+}
+
 // Solo lee registros: no cambia nada de la configuracion del pin.
 bool isOutput(int p) { return p == 16 ? (GP16E & 1) : (GPE & (1 << p)); }
 
@@ -74,10 +150,13 @@ void pollPins() {
     int level = digitalRead(p);
     bool output = isOutput(p);
     if (level == w.value && output == w.output) continue;
+    // Como mucho diez avisos por segundo y pin: una senal rapida no frena tu programa.
+    if (w.value >= 0 && millis() - w.sentAt < 100) continue;
     // Si el puerto esta ocupado se reintenta luego, sin frenar tu programa.
     if (Serial.availableForWrite() < 90) return;
     w.value = level;
     w.output = output;
+    w.sentAt = millis();
     sendState(p);
   }
 }
@@ -93,6 +172,8 @@ void sendEspNow();
 
 void sendEverything() {
   if (espnow.tx || espnow.rx) sendEspNow();
+  for (int i = 0; i < controlCount; i++) sendControl(controls[i]);
+  if (controlCount > 0) sendRemote();
   for (int p = 0; p < PINS; p++) {
     if (!watches[p].watched) continue;
     sendWatch(p);
@@ -101,7 +182,16 @@ void sendEverything() {
 }
 
 void handle(const char *line) {
-  if (strstr(line, "\"cmd\":\"hello\"")) {
+  if (strstr(line, "\"cmd\":\"alive\"")) {
+    // Una senal atrasada no reactiva un control ya vencido.
+    if (alive()) lastAlive = millis();
+  } else if (controlCount > 0 && strstr(line, "\"cmd\":\"remote\"")) {
+    setRemote(strstr(line, "\"on\":true") != nullptr);
+  } else if (strstr(line, "\"cmd\":\"set\"")) {
+    handleSet(line);
+  } else if (strstr(line, "\"cmd\":\"stop\"")) {
+    resetControls();
+  } else if (strstr(line, "\"cmd\":\"hello\"")) {
     sendHello();
   } else if (strstr(line, "\"cmd\":\"state\"")) {
     sendEverything();
@@ -142,6 +232,7 @@ bool update() {
     sendEspNow();
   }
   readCommands();
+  if (remoteOn && !alive()) setRemote(false);
   pollPins();
   minHeap = std::min<uint32_t>(minHeap, ESP.getFreeHeap());
   if (millis() - lastSystem >= 1000) {
@@ -196,7 +287,9 @@ void pinmon_report_pwm(int pin, int freq, float duty) {
   if (!running || pin == ADC_PIN || !allowed(pin) || !watches[pin].watched) return;
   Watch &w = watches[pin];
   duty = constrain(duty, 0.0f, 100.0f);
-  if (w.kind == PWM_KIND && w.freq == freq && fabsf(w.duty - duty) < 0.5f) return;
+  // Llegar a 0 o a 100 % se avisa siempre: la app no debe mostrar potencia que ya no hay.
+  bool limit = (duty == 0 || duty == 100) && duty != w.duty;
+  if (w.kind == PWM_KIND && w.freq == freq && fabsf(w.duty - duty) < 0.5f && !limit) return;
   w.kind = PWM_KIND;
   w.freq = freq;
   w.duty = duty;
@@ -215,4 +308,43 @@ void pinmon_espnow_received(const uint8_t *mac, int len) {
   espnow.rxLen = len;
   if (mac) memcpy(espnow.rxPeer, mac, 6);
   espnow.dirty = true;
+}
+
+void pinmon_control(const char *name, int min, int max) {
+  if (controlCount >= CONTROLS || max <= min || findControl(name)) return;
+  Control &c = controls[controlCount++];
+  clean(c.name, sizeof(c.name), name);
+  c.min = c.value = min;
+  c.max = max;
+  if (running) sendControl(c);
+}
+
+bool pinmon_remote() { return alive(); }
+
+int pinmon_control_value(const char *name) {
+  Control *c = findControl(name);
+  if (!c) return 0;
+  return alive() ? c->value : c->min;
+}
+
+void pinmon_value(const char *name, float value) {
+  if (!running) return;
+  Value *v = nullptr;
+  for (int i = 0; i < valueCount && !v; i++) {
+    if (!strcmp(values[i].name, name)) v = &values[i];
+  }
+  if (!v) {
+    if (valueCount >= VALUES) return;
+    v = &values[valueCount++];
+    clean(v->name, sizeof(v->name), name);
+  } else {
+    // Como mucho cinco por segundo; si no cambia, una vez por segundo.
+    uint32_t elapsed = millis() - v->sentAt;
+    if (elapsed < 200 || (value == v->value && elapsed < 1000)) return;
+  }
+  v->value = value;
+  v->sentAt = millis();
+  Serial.printf("{\"evt\":\"value\",\"name\":\"%s\",\"value\":", v->name);
+  Serial.print(value, 1);
+  Serial.println('}');
 }

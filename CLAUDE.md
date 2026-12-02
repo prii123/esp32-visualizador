@@ -15,6 +15,8 @@ habla espanol: responder, comentar y escribir la interfaz en espanol (el codigo 
 | `app/src/{history,timeline}.rs` | Historial (logica) y pestana Linea de tiempo, CSV |
 | `app/src/{capture,scope}.rs` | Analisis de flancos y pestana Onda |
 | `app/src/{sequence,tests_tab}.rs` | Motor de pruebas y pestana Pruebas |
+| `app/src/control.rs` | Pestana Control: mandos declarados por el programa, senal de vida, PARAR |
+| `app/src/erase.rs` | Boton Borrar placa: `esptool erase_flash` (ESP), con confirmacion |
 | `app/src/{program,espnow,library}.rs` | Pasos/tareas, actividad ESP-NOW, pestana Libreria |
 | `firmware/` | ESP32, ESP-IDF 5.4. `components/pinmon`: `pinmon.c` (pruebas), `observer.c`, `capture.c` |
 | `firmware-esp8266/` | NodeMCU V3, Arduino, solo firmware de pruebas |
@@ -45,7 +47,10 @@ interfaz y tienen pruebas; mantenerlo asi.
   `capture{pin}` (campo `cmd`).
 - Placa a PC (campo `evt`): `hello{ver,mode,board}`, `pin{pin,mode,value,mv,freq,duty,t}`,
   `capture{pin,res,levels,edges}`, `error{msg}`; observador: `watch`, `step`, `sys`, `espnow`.
-- `mode` es `test` u `observer`. En observador no se aceptan comandos de control.
+- `mode` es `test` u `observer`. En observador no se controlan pines.
+- Control opcional (solo libreria ESP8266): PC `remote{on}`, `set{name,value}`, `alive`, `stop`;
+  placa `control{name,min,max,value}`, `remote{on}`, `value{name,value}`. Sin `alive` 500 ms la
+  placa vuelve a la posicion segura (min).
 - `ver` actual 4 (`FIRMWARE_VERSION` en `main.rs`). Los mensajes `sys` no se guardan en SQLite.
 - Numeros de pin: GPIO en las ESP (A0 del ESP8266 = 17); en AVR A0..A7 = 14..21.
 
@@ -64,9 +69,14 @@ Al cambiar el protocolo hay que revisar los tres firmwares, las dos librerias y 
 
 ## Hardware y estado
 
-- Probado en placa: ESP32 DevKit (pruebas y observador) y NodeMCU V3 (firmware de pruebas).
-- Sin probar en hardware: Nano, ATmega328P (usuario lo usa sin cristal, 8 MHz, por ISP),
-  libreria observador ESP8266, ESP-NOW real.
+- Probado en placa: ESP32 DevKit (pruebas y observador), NodeMCU V3 (pruebas), libreria ESP8266
+  con control desde la PC y ESP-NOW real entre dos NodeMCU.
+- Sin probar en hardware: el borrado de placa (`erase.rs`), Nano, ATmega328P (usuario lo usa sin
+  cristal, 8 MHz, por ISP).
+- Proyecto real del usuario (carrito, motor brushless):
+  `OneDrive/Documentos/proyectos/CARRITO ELECTRICO/embebidos-esp8266` (sin Git; copias
+  `main.cpp.original` / `.antes-*`). Receptor MAC 40:91:51:4C:15:DE, transmisor F8:B3:B7:85:FE:EC.
+  Comprobar la MAC antes de cargar. Lleva copia de la libreria en `lib/pinmon`.
 - Ideas no hechas: ATtiny85, mini osciloscopio, historial de pruebas/capturas en la app.
 
 ## Forma de trabajar

@@ -4,7 +4,9 @@
 mod board;
 mod board_view;
 mod capture;
+mod control;
 mod db;
+mod erase;
 mod espnow;
 mod history;
 mod library;
@@ -23,6 +25,8 @@ use serde_json::json;
 
 use board::Board;
 use capture::Capture;
+use control::Control;
+use erase::Eraser;
 use espnow::EspNow;
 use library::LibraryTab;
 use link::{Event, Incoming, Link};
@@ -51,6 +55,7 @@ enum Tab {
     Tests,
     Program,
     Library,
+    Control,
 }
 
 struct PinState {
@@ -86,6 +91,8 @@ struct App {
     names: BTreeMap<u8, String>,
     program: Program,
     library: LibraryTab,
+    eraser: Eraser,
+    control: Control,
     /// None hasta que tu programa informe actividad.
     espnow: Option<EspNow>,
 }
@@ -105,6 +112,8 @@ impl App {
             names: BTreeMap::new(),
             program: Program::default(),
             library: LibraryTab::default(),
+            eraser: Eraser::default(),
+            control: Control::default(),
             espnow: None,
             db,
             port: ports.first().cloned().unwrap_or_default(),
@@ -149,7 +158,7 @@ impl App {
     }
 
     fn record(&mut self, direction: &str, line: &str) {
-        if line.starts_with("{\"evt\":\"sys\"") {
+        if line.starts_with("{\"evt\":\"sys\"") || line.starts_with("{\"evt\":\"value\"") {
             return;
         }
         if let Err(e) = self.db.log(self.session, direction, line) {
@@ -200,9 +209,13 @@ impl App {
         self.names.clear();
         self.program = Program::default();
         self.espnow = None;
+        self.control = Control::default();
     }
 
     fn disconnect(&mut self) {
+        if self.control.is_remote() {
+            self.send(json!({"cmd": "remote", "on": false}));
+        }
         self.forget_program();
         self.timeline.live.stop();
         self.scope.reset_connection();
@@ -271,6 +284,11 @@ impl App {
                             activity.rx_peer = rx_peer;
                             activity.rx_len = rx_len;
                         }
+                        Ok(Event::Control { name, min, max, value }) => {
+                            self.control.knob(name, min, max, value);
+                        }
+                        Ok(Event::Value { name, value }) => self.control.reading(name, value),
+                        Ok(Event::Remote { on }) => self.control.set_remote(on),
                         Ok(Event::Capture { pin, res, levels, edges }) => {
                             self.scope.receive(Capture::new(pin, res, &levels, &edges));
                         }
@@ -425,12 +443,29 @@ impl eframe::App for App {
         for command in self.tests.tick(&self.db, &self.pins) {
             self.send(command);
         }
-        let wait = if self.tests.is_running() { 20 } else { 200 };
+        // La senal de vida no se registra: llenaria la consola.
+        if let (Some(cmd), Some(link)) = (self.control.alive(), &self.link) {
+            let _ = link.tx.send(cmd.to_string());
+        }
+        // PARAR con el teclado desde cualquier pestana.
+        let panic_key = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Space));
+        if self.control.is_remote() && panic_key {
+            let stop = self.control.stop();
+            self.send(stop);
+        }
+        let wait = if self.control.is_remote() {
+            40
+        } else if self.tests.is_running() {
+            20
+        } else {
+            200
+        };
         ctx.request_repaint_after(Duration::from_millis(wait));
 
         egui::TopBottomPanel::top("connection").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.link.is_none(), |ui| {
+                let free = self.link.is_none() && !self.eraser.is_busy();
+                ui.add_enabled_ui(free, |ui| {
                     egui::ComboBox::from_label("Puerto")
                         .selected_text(self.port.clone())
                         .show_ui(ui, |ui| {
@@ -439,7 +474,7 @@ impl eframe::App for App {
                             }
                         });
                 });
-                ui.add_enabled_ui(self.link.is_none(), |ui| {
+                ui.add_enabled_ui(free, |ui| {
                     // La placa se detecta al conectar; aqui solo se previsualiza.
                     let mut chosen = board::current();
                     egui::ComboBox::from_id_salt("placa")
@@ -456,7 +491,10 @@ impl eframe::App for App {
                     if ui.button("Desconectar").clicked() {
                         self.disconnect();
                     }
-                } else if ui.add_enabled(!self.port.is_empty(), egui::Button::new("Conectar")).clicked() {
+                } else if ui
+                    .add_enabled(!self.port.is_empty() && !self.eraser.is_busy(), egui::Button::new("Conectar"))
+                    .clicked()
+                {
                     self.connect(ctx);
                 }
                 ui.label(match (&self.link, self.ready) {
@@ -466,8 +504,21 @@ impl eframe::App for App {
                     (Some(_), true) if self.observer => "Conectado (observando tu programa)",
                     (Some(_), true) => "Conectado",
                 });
+                ui.separator();
+                let connected = self.link.is_some();
+                self.eraser.button(ui, board::current(), &self.port, connected);
+                if self.control.is_remote() {
+                    let stop = egui::Button::new(RichText::new("PARAR").strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(190, 40, 40));
+                    if ui.add(stop).clicked() {
+                        let command = self.control.stop();
+                        self.send(command);
+                    }
+                }
             });
         });
+
+        self.eraser.window(ctx);
 
         egui::TopBottomPanel::bottom("console")
             .resizable(true)
@@ -495,6 +546,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Tests, "Pruebas");
                 ui.selectable_value(&mut self.tab, Tab::Program, "Programa");
                 ui.selectable_value(&mut self.tab, Tab::Library, "Libreria");
+                ui.selectable_value(&mut self.tab, Tab::Control, "Control");
             });
             ui.separator();
             match self.tab {
@@ -525,6 +577,15 @@ impl eframe::App for App {
                 }
                 Tab::Library => {
                     egui::ScrollArea::both().show(ui, |ui| self.library.ui(ui, board::current()));
+                    return;
+                }
+                Tab::Control => {
+                    let ready = self.ready;
+                    let step = self.program.current.as_ref().map(|c| c.0.as_str());
+                    let commands = egui::ScrollArea::both().show(ui, |ui| self.control.ui(ui, ready, step)).inner;
+                    for command in commands {
+                        self.send(command);
+                    }
                     return;
                 }
             }

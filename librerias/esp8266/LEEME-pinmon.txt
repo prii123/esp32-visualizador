@@ -25,3 +25,12 @@ ESP-NOW (indicadores TX/RX): avisa desde tus propios callbacks.
   void alRecibir(uint8_t *mac, uint8_t *datos, uint8_t len) {
     pinmon_espnow_received(mac, len);
   }
+
+Control desde la app (pestana Control):
+
+  pinmon_control("acelerador", 0, 30);   // en setup(); min es la posicion segura
+  if (pinmon_remote()) potencia = pinmon_control_value("acelerador");
+  pinmon_value("rpm", rpm);              // dato en vivo
+
+Si la app deja de responder 500 ms, pinmon_remote() pasa a false. Decide en tu programa
+que hacer en ese momento; consultalo en cada vuelta de loop().

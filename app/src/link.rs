@@ -48,6 +48,10 @@ pub enum Event {
         rx_peer: String,
         rx_len: u32,
     },
+    /// Mando declarado por tu programa.
+    Control { name: String, min: i32, max: i32, value: i32 },
+    Value { name: String, value: f32 },
+    Remote { on: bool },
     Capture {
         pin: u8,
         /// Ticks por segundo del reloj de captura.
