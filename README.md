@@ -55,6 +55,18 @@ En modo observador, el dibujo de las ESP muestra indicadores TX (naranja; rojo s
 (verde). Tu programa los alimenta con `pinmon_espnow_sent` y `pinmon_espnow_received` desde sus
 propios callbacks.
 
+## Borrar una placa
+
+**Borrar placa...** (barra superior, solo ESP32 y ESP8266, desconectado) elimina toda la memoria
+flash con el `esptool` de PlatformIO. Primero muestra la MAC y pide confirmacion. Despues hay que
+cargar un programa otra vez.
+
+## Control desde la app
+
+Si tu programa declara mandos con `pinmon_control` (por ahora solo la libreria de ESP8266), la
+pestana **Control** los muestra. Apagado por defecto; PARAR con el boton, Espacio o Esc. Si la app
+calla 500 ms, la placa deja el control y los mandos vuelven a su minimo.
+
 ## App (requiere Rust)
 
 ```powershell
@@ -95,3 +107,4 @@ lectura. Ejemplo completo en `ejemplos/observador`.
 
 `esp32-monitor.exe`, en la raiz, se abre con doble clic y guarda sus datos a su lado. Tras cambiar
 el codigo, cierra la app y vuelve a generarlo con doble clic en `generar-exe.bat`.
+"# esp32-visualizador" 
